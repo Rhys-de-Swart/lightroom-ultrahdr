@@ -15,6 +15,14 @@ namespace {
 constexpr double kSdrWhiteNits = 203.0;    // ITU-R BT.2408 reference white
 constexpr double kPqMaxNits = 10000.0;     // SMPTE ST 2084 ceiling
 
+// Widest HDR/SDR ratio the gain map may store, per pixel and channel. libultrahdr
+// measures the range actually present and only narrows it to these limits, which
+// keep a few near-black outliers from using up the map's 8 bits. The limits must
+// not come from the HDR peak: a highlight that is dark in the SDR edit needs a
+// ratio well above the peak, and a minimum below 1 is what lets HDR be darker.
+constexpr float kMinContentBoost = 1.0f / 8.0f;   // -3 stops
+constexpr float kMaxContentBoost = 16.0f;         // +4 stops
+
 // IEEE-754 half -> float. Exact and deterministic; used to recover the linear
 // sample values from the encoded f16 buffer for the percentile computation.
 float halfToFloat(uint16_t h) {
@@ -205,7 +213,8 @@ bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
     if (e.error_code != UHDR_CODEC_OK) return fail("set HDR raw image", e);
     e = uhdr_enc_set_compressed_image(enc, &sdr, UHDR_SDR_IMG);
     if (e.error_code != UHDR_CODEC_OK) return fail("set SDR compressed image", e);
-    e = uhdr_enc_set_min_max_content_boost(enc, 1.0f, static_cast<float>(clamps.K));
+    e = uhdr_enc_set_min_max_content_boost(
+        enc, kMinContentBoost, std::max(kMaxContentBoost, static_cast<float>(clamps.K)));
     if (e.error_code != UHDR_CODEC_OK) return fail("set min/max content boost", e);
     e = uhdr_enc_set_target_display_peak_brightness(enc, static_cast<float>(clamps.L));
     if (e.error_code != UHDR_CODEC_OK) return fail("set target display peak brightness", e);
