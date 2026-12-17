@@ -18,7 +18,7 @@
 
 namespace {
 
-constexpr char kToolVersion[] = "1.0.0";
+constexpr char kToolVersion[] = "1.1.0";
 
 void printUsage(const char* argv0) {
     std::printf(

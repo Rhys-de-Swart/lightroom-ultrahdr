@@ -41,13 +41,65 @@ it for a copy you downloaded from this repository's Releases page.
 
 ## Usage
 
-1. Take your photo and create an virtual copy of it. edit the copy with hdr mode enabled, and teh base image in sdr.
-2. Select both in the Library grid.
-3. **File ▸ Plug-in Extras ▸ Merge SDR + HDR to UltraHDR…**
-4. Pick an output location and run.
+### 1. Make the HDR copy
 
-The plugin figures out which selected photo is the HDR one and which is the SDR
-one automatically, exports both renditions, and writes the merged UltraHDR JPEG.
+1. Edit your photo as normal, in SDR. This is what people without an HDR screen will see.
+2. Create a virtual copy (**Photo ▸ Create Virtual Copy**).
+3. In the copy, turn on **HDR** in the Develop module's Basic panel and edit it for HDR
+   screens: brighter highlights, more contrast and so on. Keep the crop the same as the SDR edit.
+
+The plugin tells the two apart by the HDR setting, so the copy's name doesn't matter.
+
+### 2. Export
+
+1. In the Library grid, select the **SDR** photos you want. You don't need to select
+   their HDR copies; the plugin finds them.
+2. Open **File ▸ Export…** and choose **UltraHDR** in the **Export To** menu at the top.
+3. Set Export Location, File Naming, Image Sizing, Output Sharpening, Metadata and
+   Watermarking as you would for any export. They apply to the final file, and the
+   HDR copy is rendered with the same size, sharpening and watermark so the two line up.
+4. Pick options in the **UltraHDR** section (below), then click **Export**.
+
+Each photo is written as a single file that shows your SDR edit on normal screens
+and your HDR edit on HDR screens. You can save the settings as an export preset
+like any other.
+
+If a photo can't be merged, it is listed at the end with the reason (for example, it
+has no HDR copy). When a merge fails, the plain SDR file is kept with `_SDR-only` added
+to its name.
+
+### UltraHDR options
+
+| Option | What it does |
+|---|---|
+| **Format** | **UltraHDR JPEG** works almost everywhere. **AVIF with gain map** is smaller and 10-bit, but fewer apps show its HDR. For AVIF, File Settings switches to TIFF while exporting; only its Color Space is used. |
+| **AVIF quality** | Quality of the SDR image in an AVIF (1–100). |
+| **HDR color space** | Leave on **Match SDR**. File Settings' Color Space must be sRGB, Display P3 or Rec. 2020. |
+| **Gain map quality** | JPEG quality of the HDR layer only (1–100). With JPEG, the SDR image is never re-compressed; it keeps the Quality set in File Settings. |
+| **Gain map resolution** | Full, half or quarter resolution. Smaller makes a smaller file, with softer HDR detail. |
+| **Export photos without an HDR copy as normal JPEGs** | Otherwise photos without an HDR copy are skipped. |
+| **Make it work on Instagram** | See below. |
+
+### Instagram
+
+Tick **Make it work on Instagram** (JPEG only). The plugin then:
+
+- sets Image Sizing to 1080 px wide, the width Instagram uses;
+- center-crops photos taller than 3:4 or wider than 1.91:1 to the nearest of those
+  (a 2:3 portrait becomes 3:4). Photos already in that range aren't cropped;
+- keeps the HDR version at least as bright as the SDR version everywhere. Instagram
+  shows the photo in SDR otherwise. Any part of your HDR edit that is darker than the
+  SDR edit shows at SDR brightness.
+
+In our tests, HDR survived when the file was **uploaded from a web browser on a computer**
+and viewed in the Instagram phone app. Upload at the original ratio: cropping or
+adding a filter in Instagram removes the HDR. Instagram on the web shows SDR only.
+
+### The older menu command
+
+**File ▸ Plug-in Extras ▸ Merge SDR + HDR to UltraHDR…** still works: select one SDR
+photo and its HDR copy, then pick an output location. The export above is
+recommended. The menu command doesn't keep location metadata, and its SDR quality is fixed.
 
 ### build from source
 
