@@ -20,6 +20,9 @@ available at the upstream URLs and in the fetched source under `build/_deps/`.
 - Upstream: https://github.com/AOMediaCodec/libavif
 - Pinned commit: c5240fc79fe5c2407e10afd35f5505ef6333ea49 (v1.4.2)
 - License: BSD-2-Clause
+- **Modified:** `src/gainmap.c` is patched at build time
+  (`cmake/patches/libavif-shared-gainmap-range.patch`) so all three channels of a
+  gain map share one range and one set of offsets.
 - Fetched by CMake `FetchContent` — keep the pinned commit here in sync with
   `CMakeLists.txt`.
 

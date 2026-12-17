@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.15)
 # libjpeg-turbo as a separate project that doesn't get this setting, so release
 # builds also export MACOSX_DEPLOYMENT_TARGET (see .github/workflows/build.yml).
 set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
-project(uhdrtool VERSION 1.1.0 LANGUAGES C CXX)
+project(uhdrtool VERSION 1.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +61,10 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/AOMediaCodec/libavif.git
     # v1.4.2 — keep in sync with licenses/NOTICE.md.
     GIT_TAG        c5240fc79fe5c2407e10afd35f5505ef6333ea49
+    # One shared gain-map range for all three channels; see the patch for why.
+    PATCH_COMMAND  ${CMAKE_COMMAND}
+                   -DPATCH=${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libavif-shared-gainmap-range.patch
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ApplyPatch.cmake
 )
 FetchContent_MakeAvailable(libavif)
 

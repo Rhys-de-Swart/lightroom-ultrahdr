@@ -5,6 +5,7 @@
 //          primaries (libavif can't write linear values above SDR white).
 // exif.bin: the EXIF block, if any.
 // Prints key=value facts about the file to stdout.
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -60,6 +61,19 @@ int main(int argc, char** argv) {
                     gm->image->width,
                     static_cast<double>(gm->baseHdrHeadroom.n) / gm->baseHdrHeadroom.d,
                     static_cast<double>(gm->alternateHdrHeadroom.n) / gm->alternateHdrHeadroom.d);
+        // 1 when all three channels share one range and offsets, so the file stores
+        // the metadata once. Apple's decoders need that (see RESEARCH.md).
+        bool shared = true;
+        auto same = [](avifSignedFraction a, avifSignedFraction b) {
+            return static_cast<int64_t>(a.n) * b.d == static_cast<int64_t>(b.n) * a.d;
+        };
+        for (int c = 1; c < 3; ++c) {
+            shared = shared && same(gm->gainMapMin[c], gm->gainMapMin[0]) &&
+                     same(gm->gainMapMax[c], gm->gainMapMax[0]) &&
+                     same(gm->baseOffset[c], gm->baseOffset[0]) &&
+                     same(gm->alternateOffset[c], gm->alternateOffset[0]);
+        }
+        std::printf("gainmap_shared_range=%d\n", shared ? 1 : 0);
         avifRGBImage hdr;
         std::memset(&hdr, 0, sizeof(hdr));
         avifRGBImageSetDefaults(&hdr, img);

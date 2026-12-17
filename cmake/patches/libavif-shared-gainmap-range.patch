@@ -1,0 +1,42 @@
+--- a/src/gainmap.c
++++ b/src/gainmap.c
+@@ -666,6 +666,21 @@
+                     baseOffset[c] = AVIF_MIN(baseOffset[c] - channelMin[c], maxOffset);
+                 }
+             }
++        }
++    }
++
++    // uhdrtool patch: one shared range and one set of offsets for all channels, so
++    // the metadata is written once (is_multichannel = 0) while the gain map keeps
++    // its colour. Apple's decoders tone-map per-channel metadata badly on SDR
++    // screens (the image shows about a stop too dark).
++    if (!singleChannel) {
++        for (int c = 1; c < 3; ++c) {
++            baseOffset[0] = AVIF_MAX(baseOffset[0], baseOffset[c]);
++            alternateOffset[0] = AVIF_MAX(alternateOffset[0], alternateOffset[c]);
++        }
++        for (int c = 1; c < 3; ++c) {
++            baseOffset[c] = baseOffset[0];
++            alternateOffset[c] = alternateOffset[0];
+         }
+     }
+ 
+@@ -748,6 +763,17 @@
+         }
+     }
+ 
++    if (!singleChannel) {   // uhdrtool patch, see above
++        for (int c = 1; c < 3; ++c) {
++            gainMapMinLog2[0] = AVIF_MIN(gainMapMinLog2[0], gainMapMinLog2[c]);
++            gainMapMaxLog2[0] = AVIF_MAX(gainMapMaxLog2[0], gainMapMaxLog2[c]);
++        }
++        for (int c = 1; c < 3; ++c) {
++            gainMapMinLog2[c] = gainMapMinLog2[0];
++            gainMapMaxLog2[c] = gainMapMaxLog2[0];
++        }
++    }
++
+     // Populate the gain map metadata's min and max values.
+     for (int c = 0; c < 3; ++c) {
+         if (!avifDoubleToSignedFraction(gainMapMinLog2[singleChannel ? 0 : c], &gainMap->gainMapMin[c]) ||

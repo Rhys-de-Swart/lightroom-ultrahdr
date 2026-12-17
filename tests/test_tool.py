@@ -94,6 +94,9 @@ def check_avif(w, h, gamut=0, scale=1, hdr_too=True):
             print(f"ok  AVIF {w}x{h} plain  SDR error {sdr_err.mean():.4f}  {size // 1024} KB")
             return
         assert facts["gainmap"] == "1"
+        # macOS shows the AVIF about a stop too dark on SDR screens if each colour
+        # channel has its own gain-map range (patched in libavif).
+        assert facts["gainmap_shared_range"] == "1", "gain map ranges differ per channel"
         assert int(facts["gainmap_width"]) == (w + scale // 2) // scale
         err = error_in_stops(out_hdr, hdr)
         assert err.mean() < .05 and np.percentile(err, 99) < .2, \

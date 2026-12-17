@@ -110,7 +110,23 @@ a big obvious highlight.
 - We didn't let Lightroom export the AVIF and add a gain map afterwards: the gain map
   has to be computed against the exact base image, and adding one would mean decoding
   and re-encoding Lightroom's AVIF anyway.
-- Which apps show AVIF HDR hasn't been tested yet.
+- **macOS shows AVIFs too dark on SDR screens if each colour channel has its own
+  gain-map range** (Dec 2026, Preview on an SDR monitor). libavif works out a range
+  per channel; libultrahdr gives the JPEG one shared range. macOS's HDR decode of
+  both files was identical to libavif's and libultrahdr's (within 1%), and its SDR
+  decode returned the stored SDR exactly. But when tone-mapping the HDR version
+  for an SDR screen, which Preview does for AVIFs, the per-channel file came out
+  about a stop darker (mean level 34.6 against 47.8 out of 255). Ruled out by
+  editing a copy of the file: the HDR transfer label (PQ vs sRGB, linear,
+  unspecified), the content light level (`clli`), and the 1/64 offsets.
+  A greyscale gain map fixed it but put the red/green balance of bright areas off by
+  1.2 stops on average (the taillight came out SDR-coloured). The fix is a patch to
+  libavif (`cmake/patches/`) that gives the three channels one shared range and
+  one set of offsets while keeping the colour gain map. The file then stores the
+  metadata once; HDR accuracy was unchanged (0.033 vs 0.035 stops) and the file
+  came out 17% smaller.
+- To check a file: `avifdecode` prints `gainmap_shared_range=1` when it's right.
+- Which apps show AVIF HDR hasn't been tested yet, beyond macOS Preview.
 
 ## Lightroom Classic
 
