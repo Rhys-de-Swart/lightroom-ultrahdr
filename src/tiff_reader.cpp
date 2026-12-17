@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -153,11 +154,166 @@ constexpr uint16_t kHalfOne = 0x3c00;  // 1.0 in IEEE half
 
 }  // namespace
 
-bool readDirectHdrTiff(const std::string& path, HdrImage& out, std::string& error) {
-    std::vector<uint8_t> bytes;
-    if (!readWholeFile(path, bytes, error)) return false;
+namespace {
 
+// What the reader needs from the first IFD.
+struct TiffInfo {
     Reader r;
+    uint32_t width = 0, height = 0;
+    uint32_t compression = 1;       // default: none
+    uint32_t samplesPerPixel = 1;
+    uint32_t planarConfig = 1;      // default: chunky
+    bool haveSubIFD = false;
+    uint32_t sampleFormat = 1;      // default: unsigned integer
+    std::vector<uint32_t> bitsPerSample;
+    std::vector<uint32_t> stripOffsets;
+    std::vector<uint32_t> stripByteCounts;
+    std::vector<uint8_t> xmp;       // XMLPacket (700)
+    uint32_t ifdOffset = 0;         // first IFD, for copying EXIF out of it
+};
+
+// ---- EXIF: copy the TIFF's metadata tags into a standalone Exif block --------
+//
+// In a TIFF, EXIF lives in the file's own IFD0 plus the Exif, GPS and Interop
+// sub-IFDs it points to. AVIF stores EXIF as a separate TIFF-structured block, so
+// those IFDs are copied into a new block, in the source byte order (values are
+// copied as raw bytes), with every offset rewritten.
+
+constexpr uint16_t kExifIfdTag = 34665, kGpsIfdTag = 34853, kInteropIfdTag = 40965;
+
+// IFD0 tags that describe this file's pixels rather than the photo, or that are
+// stored separately (XMP) or deliberately left out (Orientation: Lightroom's
+// render is already upright, and AVIF has its own rotation boxes).
+bool isImageStructureTag(uint16_t tag) {
+    switch (tag) {
+        case 254: case 255: case 256: case 257: case 258: case 259: case 262: case 266:
+        case 273: case 274: case 277: case 278: case 279: case 280: case 281: case 284:
+        case 317: case 322: case 323: case 324: case 325: case 330: case 338: case 339:
+        case 340: case 341: case 700: case 33723: case 34377: case 34675:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ExifEntry {
+    uint16_t tag = 0, type = 0;
+    uint32_t count = 0;
+    std::vector<uint8_t> value;     // raw bytes in the source byte order
+    std::vector<ExifEntry> child;   // entries of the sub-IFD this tag points to
+    bool isPointer = false;
+};
+
+bool readExifIfd(const Reader& r, uint32_t off, bool top, int depth,
+                 std::vector<ExifEntry>& out) {
+    uint16_t n;
+    if (depth > 3 || !r.u16(off, n) || n > 1000) return false;
+    for (uint16_t i = 0; i < n; ++i) {
+        const size_t at = size_t(off) + 2 + size_t(i) * 12;
+        ExifEntry e;
+        if (!r.u16(at, e.tag) || !r.u16(at + 2, e.type) || !r.u32(at + 4, e.count)) return false;
+        if (top && isImageStructureTag(e.tag)) continue;
+        if (e.tag == kExifIfdTag || e.tag == kGpsIfdTag || e.tag == kInteropIfdTag) {
+            uint32_t childOff;
+            if (!r.u32(at + 8, childOff) || !readExifIfd(r, childOff, false, depth + 1, e.child))
+                continue;   // skip a broken sub-IFD rather than failing the export
+            e.isPointer = true;
+            e.type = 4;     // LONG
+            e.count = 1;
+            out.push_back(std::move(e));
+            continue;
+        }
+        const size_t ts = typeSize(e.type);
+        if (ts == 0) continue;
+        const size_t len = ts * e.count;
+        size_t src = at + 8;
+        if (len > 4) {
+            uint32_t valueOff;
+            if (!r.u32(at + 8, valueOff)) return false;
+            src = valueOff;
+        }
+        if (src + len > r.size) continue;
+        e.value.assign(r.data + src, r.data + src + len);
+        out.push_back(std::move(e));
+    }
+    return true;
+}
+
+struct ExifWriter {
+    bool big = false;
+    std::vector<uint8_t> buf;
+
+    void put16(size_t at, uint16_t v) {
+        buf[at] = big ? uint8_t(v >> 8) : uint8_t(v);
+        buf[at + 1] = big ? uint8_t(v) : uint8_t(v >> 8);
+    }
+    void put32(size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            buf[at + i] = uint8_t(v >> (big ? 24 - 8 * i : 8 * i));
+        }
+    }
+    void align() { if (buf.size() & 1) buf.push_back(0); }
+
+    // Appends the IFD and everything it points to; returns its offset.
+    uint32_t write(std::vector<ExifEntry>& entries) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const ExifEntry& a, const ExifEntry& b) { return a.tag < b.tag; });
+        align();
+        const size_t ifd = buf.size();
+        buf.resize(ifd + 2 + entries.size() * 12 + 4, 0);
+        put16(ifd, static_cast<uint16_t>(entries.size()));
+        for (size_t i = 0; i < entries.size(); ++i) {
+            ExifEntry& e = entries[i];
+            const size_t at = ifd + 2 + i * 12;
+            put16(at, e.tag);
+            put16(at + 2, e.type);
+            put32(at + 4, e.count);
+            if (e.isPointer) continue;  // filled in below
+            if (e.value.size() <= 4) {
+                std::copy(e.value.begin(), e.value.end(), buf.begin() + at + 8);
+            } else {
+                align();
+                put32(at + 8, static_cast<uint32_t>(buf.size()));
+                buf.insert(buf.end(), e.value.begin(), e.value.end());
+            }
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!entries[i].isPointer) continue;
+            const uint32_t child = write(entries[i].child);
+            put32(ifd + 2 + i * 12 + 8, child);
+        }
+        return static_cast<uint32_t>(ifd);
+    }
+};
+
+// Empty if the TIFF has no EXIF worth copying.
+std::vector<uint8_t> buildExif(const Reader& r, uint32_t ifdOffset) {
+    std::vector<ExifEntry> entries;
+    if (!readExifIfd(r, ifdOffset, true, 0, entries) || entries.empty()) return {};
+    ExifWriter w;
+    w.big = r.big;
+    w.buf = {uint8_t(r.big ? 'M' : 'I'), uint8_t(r.big ? 'M' : 'I'), 0, 0, 0, 0, 0, 0};
+    w.put16(2, 42);
+    w.put32(4, w.write(entries));
+    return w.buf;
+}
+
+// Copy the raw bytes of a BYTE/UNDEFINED tag, such as the XMP packet.
+void readBlob(const Reader& r, uint16_t type, uint32_t count, size_t valueFieldOff,
+              std::vector<uint8_t>& out) {
+    if (typeSize(type) != 1 || count == 0) return;
+    size_t base = valueFieldOff;
+    if (count > 4) {
+        uint32_t off;
+        if (!r.u32(valueFieldOff, off)) return;
+        base = off;
+    }
+    if (base + count > r.size) return;
+    out.assign(r.data + base, r.data + base + count);
+}
+
+bool parseTiff(const std::vector<uint8_t>& bytes, TiffInfo& t, std::string& error) {
+    Reader& r = t.r;
     r.data = bytes.data();
     r.size = bytes.size();
 
@@ -171,22 +327,10 @@ bool readDirectHdrTiff(const std::string& path, HdrImage& out, std::string& erro
 
     uint32_t ifdOff;
     if (!r.u32(4, ifdOff)) { error = "truncated TIFF (no IFD offset)"; return false; }
+    t.ifdOffset = ifdOff;
 
     uint16_t numEntries;
     if (!r.u16(ifdOff, numEntries)) { error = "truncated TIFF (no IFD)"; return false; }
-
-    // Tags we care about.
-    uint32_t width = 0, height = 0;
-    uint32_t compression = 1;       // default: none
-    uint32_t samplesPerPixel = 1;
-    uint32_t planarConfig = 1;      // default: chunky
-    uint32_t rowsPerStrip = 0xffffffffu;
-    bool haveSubIFD = false;
-    bool sampleFormatFloat = false;
-    bool sawSampleFormat = false;
-    std::vector<uint32_t> bitsPerSample;
-    std::vector<uint32_t> stripOffsets;
-    std::vector<uint32_t> stripByteCounts;
 
     for (uint16_t e = 0; e < numEntries; ++e) {
         size_t entryOff = static_cast<size_t>(ifdOff) + 2 + size_t(e) * 12;
@@ -205,77 +349,88 @@ bool readDirectHdrTiff(const std::string& path, HdrImage& out, std::string& erro
         };
 
         switch (tag) {
-            case 256: scalar(width); break;
-            case 257: scalar(height); break;
-            case 258: readIntArray(r, type, count, valueField, bitsPerSample); break;
-            case 259: scalar(compression); break;
-            case 273: readIntArray(r, type, count, valueField, stripOffsets); break;
-            case 277: scalar(samplesPerPixel); break;
-            case 278: scalar(rowsPerStrip); break;
-            case 279: readIntArray(r, type, count, valueField, stripByteCounts); break;
-            case 284: scalar(planarConfig); break;
-            case 330: haveSubIFD = true; break;  // SubIFD => gain map
-            case 339: {
-                std::vector<uint32_t> sf;
-                if (readIntArray(r, type, count, valueField, sf) && !sf.empty()) {
-                    sawSampleFormat = true;
-                    sampleFormatFloat = (sf[0] == 3);  // 3 = IEEE float
-                }
-                break;
-            }
+            case 256: scalar(t.width); break;
+            case 257: scalar(t.height); break;
+            case 258: readIntArray(r, type, count, valueField, t.bitsPerSample); break;
+            case 259: scalar(t.compression); break;
+            case 273: readIntArray(r, type, count, valueField, t.stripOffsets); break;
+            case 277: scalar(t.samplesPerPixel); break;
+            case 279: readIntArray(r, type, count, valueField, t.stripByteCounts); break;
+            case 284: scalar(t.planarConfig); break;
+            case 330: t.haveSubIFD = true; break;  // SubIFD => gain map
+            case 339: scalar(t.sampleFormat); break;
+            case 700: readBlob(r, type, count, valueField, t.xmp); break;
             default: break;
         }
     }
+    return true;
+}
+
+// Checks shared by both kinds of input.
+bool checkLayout(const TiffInfo& t, std::string& error) {
+    if (t.compression != 1) {
+        error = "unsupported TIFF compression (" + std::to_string(t.compression) +
+                "); expected uncompressed.";
+        return false;
+    }
+    if (t.planarConfig != 1) {
+        error = "unsupported planar TIFF; expected chunky (interleaved) pixels.";
+        return false;
+    }
+    if (t.samplesPerPixel != 3 && t.samplesPerPixel != 4) {
+        error = "unsupported sample count (" + std::to_string(t.samplesPerPixel) +
+                "); expected RGB or RGBA.";
+        return false;
+    }
+    if (t.width == 0 || t.height == 0) { error = "TIFF has zero dimensions"; return false; }
+    if (t.stripOffsets.empty() || t.stripOffsets.size() != t.stripByteCounts.size()) {
+        error = "TIFF strip table missing or inconsistent";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool readDirectHdrTiff(const std::string& path, HdrImage& out, std::string& error) {
+    std::vector<uint8_t> bytes;
+    if (!readWholeFile(path, bytes, error)) return false;
+    TiffInfo t;
+    if (!parseTiff(bytes, t, error)) return false;
+    const Reader& r = t.r;
 
     // ---- classify (per the hdr-tiff-reader spec) ----------------------------
-    if (haveSubIFD) {
+    if (t.haveSubIFD) {
         error = "this TIFF has a SubIFD gain map (\"Maximize Compatibility\" was ON).\n"
                 "Re-export with 32-bit float and \"Maximize Compatibility\" OFF.";
         return false;
     }
-    if (!sawSampleFormat || !sampleFormatFloat) {
+    if (t.sampleFormat != 3) {
         error = "expected a 32-bit float HDR TIFF; this file is not float.\n"
                 "Re-export at 32 bits/component with HDR Output on.";
         return false;
     }
-    for (uint32_t b : bitsPerSample) {
+    for (uint32_t b : t.bitsPerSample) {
         if (b != 32) {
             error = "expected 32 bits/component float; got " + std::to_string(b) + ".\n"
                     "Re-export at 32 bits/component with HDR Output on.";
             return false;
         }
     }
-    if (compression != 1) {
-        error = "unsupported TIFF compression (" + std::to_string(compression) +
-                "); expected uncompressed.";
-        return false;
-    }
-    if (planarConfig != 1) {
-        error = "unsupported planar TIFF; expected chunky (interleaved) pixels.";
-        return false;
-    }
-    if (samplesPerPixel != 3 && samplesPerPixel != 4) {
-        error = "unsupported sample count (" + std::to_string(samplesPerPixel) +
-                "); expected RGB or RGBA.";
-        return false;
-    }
-    if (width == 0 || height == 0) { error = "TIFF has zero dimensions"; return false; }
-    if (stripOffsets.empty() || stripOffsets.size() != stripByteCounts.size()) {
-        error = "TIFF strip table missing or inconsistent";
-        return false;
-    }
+    if (!checkLayout(t, error)) return false;
 
     // ---- decode uncompressed float32 strips into RGBA half ------------------
-    const uint32_t spp = samplesPerPixel;
+    const uint32_t width = t.width, height = t.height;
+    const uint32_t spp = t.samplesPerPixel;
     const uint64_t expectedSamples = uint64_t(width) * height * spp;
     out.width = static_cast<int>(width);
     out.height = static_cast<int>(height);
     out.rgba_f16.assign(size_t(width) * height * 4, 0);
 
     uint64_t sampleIdx = 0;  // running index over R,G,B[,A] samples in row-major order
-    for (size_t s = 0; s < stripOffsets.size(); ++s) {
-        size_t off = stripOffsets[s];
-        uint32_t nbytes = stripByteCounts[s];
+    for (size_t s = 0; s < t.stripOffsets.size(); ++s) {
+        size_t off = t.stripOffsets[s];
+        uint32_t nbytes = t.stripByteCounts[s];
         if (nbytes % 4 != 0) { error = "strip byte count not float-aligned"; return false; }
         uint32_t nfloats = nbytes / 4;
         if (off + nbytes > r.size) { error = "strip extends past end of file"; return false; }
@@ -303,6 +458,53 @@ bool readDirectHdrTiff(const std::string& path, HdrImage& out, std::string& erro
     for (size_t p = 0; p < size_t(width) * height; ++p) {
         out.rgba_f16[p * 4 + 3] = kHalfOne;
     }
+    return true;
+}
+
+bool readSdrTiff16(const std::string& path, SdrImage& out, std::string& error) {
+    std::vector<uint8_t> bytes;
+    if (!readWholeFile(path, bytes, error)) return false;
+    TiffInfo t;
+    if (!parseTiff(bytes, t, error)) return false;
+    const Reader& r = t.r;
+
+    if (t.sampleFormat != 1) {
+        error = "expected a 16-bit SDR TIFF; this file is floating point.";
+        return false;
+    }
+    for (uint32_t b : t.bitsPerSample) {
+        if (b != 16) {
+            error = "expected 16 bits/component; got " + std::to_string(b) + ".";
+            return false;
+        }
+    }
+    if (!checkLayout(t, error)) return false;
+
+    const uint32_t spp = t.samplesPerPixel;
+    const uint64_t expectedSamples = uint64_t(t.width) * t.height * spp;
+    out.width = static_cast<int>(t.width);
+    out.height = static_cast<int>(t.height);
+    out.rgb16.assign(size_t(t.width) * t.height * 3, 0);
+
+    uint64_t sampleIdx = 0;
+    for (size_t s = 0; s < t.stripOffsets.size(); ++s) {
+        size_t off = t.stripOffsets[s];
+        uint32_t nbytes = t.stripByteCounts[s];
+        if (off + nbytes > r.size) { error = "strip extends past end of file"; return false; }
+        for (uint32_t i = 0; i + 1 < nbytes && sampleIdx < expectedSamples; i += 2, ++sampleIdx) {
+            uint16_t v;
+            r.u16(off + i, v);
+            uint64_t pixel = sampleIdx / spp;
+            uint32_t chan = static_cast<uint32_t>(sampleIdx % spp);
+            if (chan < 3) out.rgb16[size_t(pixel) * 3 + chan] = v;
+        }
+    }
+    if (sampleIdx != expectedSamples) {
+        error = "TIFF pixel data is shorter than its declared dimensions";
+        return false;
+    }
+    out.xmp = std::move(t.xmp);
+    out.exif = buildExif(r, t.ifdOffset);
     return true;
 }
 

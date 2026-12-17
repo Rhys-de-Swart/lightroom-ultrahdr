@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(uhdrtool VERSION 1.0.0 LANGUAGES CXX)
+project(uhdrtool VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,8 +40,30 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(libultrahdr)
 
+# --- libavif, for AVIF output ---------------------------------------------------
+# LOCAL makes libavif fetch and build libaom (the AV1 encoder and decoder) and
+# libyuv (needed to downscale the gain map) itself, so everything links statically.
+set(AVIF_CODEC_AOM LOCAL)
+set(AVIF_LIBYUV LOCAL)
+set(AVIF_LIBSHARPYUV OFF)
+set(AVIF_LIBXML2 OFF)
+set(AVIF_JPEG OFF)
+set(AVIF_ZLIBPNG OFF)
+set(AVIF_BUILD_APPS OFF)
+set(AVIF_BUILD_TESTS OFF)
+
+FetchContent_Declare(
+    libavif
+    GIT_REPOSITORY https://github.com/AOMediaCodec/libavif.git
+    # v1.4.2 — keep in sync with licenses/NOTICE.md.
+    GIT_TAG        c5240fc79fe5c2407e10afd35f5505ef6333ea49
+)
+FetchContent_MakeAvailable(libavif)
+
 # --- uhdrtool -----------------------------------------------------------------
-add_executable(uhdrtool src/main.cpp src/tiff_reader.cpp src/encoder.cpp src/jpeg_crop.cpp)
+add_executable(uhdrtool src/main.cpp src/tiff_reader.cpp src/encoder.cpp src/jpeg_crop.cpp
+    src/avif_encoder.cpp)
+target_link_libraries(uhdrtool PRIVATE avif)
 # The second and third are libjpeg-turbo's headers, as built by libultrahdr above.
 target_include_directories(uhdrtool PRIVATE
     ${libultrahdr_SOURCE_DIR}
@@ -68,6 +90,10 @@ if(TARGET uhdr-static)
 else()
     target_link_libraries(uhdrdecode PRIVATE uhdr)
 endif()
+
+# --- avifdecode (tests only; build it by name) ---------------------------------
+add_executable(avifdecode EXCLUDE_FROM_ALL tests/avifdecode.cpp)
+target_link_libraries(avifdecode PRIVATE avif)
 
 # --- Drop the built binary into the .lrplugin bundle --------------------------
 # The plugin (BinaryLocator.lua) loads <plugin>/bin/<win|mac>/uhdrtool[.exe].

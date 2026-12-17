@@ -5,8 +5,9 @@ ToolRunner.lua
 Build and run the `uhdrtool` command line via LrTasks.execute.
 
 Contract (design D8): all inputs and the output are plain CLI arguments —
-    uhdrtool --hdr <tiff> --sdr <jpg> --out <final.jpg> [--cgamut N] [--sgamut N]
-                 [--gainmap-quality Q] [--gainmap-scale S]
+    uhdrtool [--format avif] --hdr <tiff> --sdr <jpg or 16-bit tiff> --out <file>
+                 [--cgamut N] [--sgamut N] [--quality Q] [--gainmap-quality Q]
+                 [--gainmap-scale S]
 
 Quoting: every path is wrapped in double quotes. On Windows the WHOLE command is
 additionally wrapped in an outer pair of quotes, because cmd.exe strips one layer
@@ -36,10 +37,11 @@ ToolRunner.SGAMUT = { ["sRGB"] = 0, ["DisplayP3"] = 1, ["Rec2020"] = 2 }
 
 --[[
 Build the command string.
-  spec = { binary=, hdr=, sdr=, out=, cgamut=<int?>, sgamut=<int?>, gainmapQuality=<int?>,
-           gainmapScale=<int?>, minAspect=<number?>, maxAspect=<number?>,
-           neverDarker=<bool?>, logPath=<file for the tool's output?> }
-  Leave out `hdr` to only crop the SDR JPEG.
+  spec = { binary=, hdr=, sdr=, out=, format=<'avif'?>, quality=<int?>, cgamut=<int?>,
+           sgamut=<int?>, gainmapQuality=<int?>, gainmapScale=<int?>,
+           minAspect=<number?>, maxAspect=<number?>, neverDarker=<bool?>,
+           logPath=<file for the tool's output?> }
+  Leave out `hdr` to only crop the SDR JPEG, or to write a plain AVIF.
 ]]
 function ToolRunner.buildCommand(spec)
 	local parts = {
@@ -47,6 +49,8 @@ function ToolRunner.buildCommand(spec)
 		"--sdr", quote(spec.sdr),
 		"--out", quote(spec.out),
 	}
+	if spec.format then parts[#parts + 1] = "--format"; parts[#parts + 1] = spec.format end
+	if spec.quality then parts[#parts + 1] = "--quality"; parts[#parts + 1] = tostring(spec.quality) end
 	if spec.hdr then parts[#parts + 1] = "--hdr"; parts[#parts + 1] = quote(spec.hdr) end
 	if spec.cgamut then parts[#parts + 1] = "--cgamut"; parts[#parts + 1] = tostring(spec.cgamut) end
 	if spec.sgamut then parts[#parts + 1] = "--sgamut"; parts[#parts + 1] = tostring(spec.sgamut) end

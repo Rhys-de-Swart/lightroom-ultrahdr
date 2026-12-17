@@ -1,11 +1,6 @@
-// uhdrtool — fuse a Lightroom direct-HDR float TIFF + an SDR JPEG into an
-// UltraHDR (ISO 21496-1) gain-map JPEG, by calling libultrahdr in-process.
-//
-// This file is currently the CLI skeleton only: argument surface, --help, and
-// --version. The TIFF reader, clamp computation, and the libultrahdr encode call
-// are added by their respective OpenSpec changes (hdr-tiff-reader,
-// ultrahdr-encoding). It links libultrahdr now so the build path is exercised
-// end-to-end from the real source tree.
+// uhdrtool — fuse a Lightroom direct-HDR float TIFF with the SDR edit into one
+// ISO 21496-1 gain-map image: an UltraHDR JPEG (libultrahdr; the SDR JPEG passes
+// through untouched) or an AVIF (libavif; encoded from a 16-bit SDR TIFF).
 
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +13,8 @@
 #include "tiff_reader.h"
 #include "encoder.h"
 #include "jpeg_crop.h"
+#include "avif_encoder.h"
+#include "avif/avif.h"
 
 namespace {
 
@@ -29,13 +26,21 @@ void printUsage(const char* argv0) {
         "\n"
         "Usage:\n"
         "  %s --hdr <in.tif> --sdr <in.jpg> --out <out.jpg> [options]\n"
+        "  %s --format avif --hdr <in.tif> --sdr <in16.tif> --out <out.avif> [options]\n"
         "\n"
         "Required:\n"
-        "  --hdr <path>     32-bit float direct-HDR TIFF (Maximize Compatibility OFF)\n"
-        "  --sdr <path>     SDR JPEG (passed through as the primary image)\n"
-        "  --out <path>     output UltraHDR JPEG\n"
+        "  --hdr <path>     32-bit float direct-HDR TIFF (Maximize Compatibility OFF).\n"
+        "                   For AVIF it may be left out to write a plain AVIF\n"
+        "  --sdr <path>     SDR JPEG (passed through as the primary image), or for\n"
+        "                   AVIF an uncompressed 16-bit TIFF\n"
+        "  --out <path>     output file\n"
         "\n"
         "Options:\n"
+        "  --format <jpeg|avif>\n"
+        "                   output format (default jpeg). AVIF encodes the SDR image\n"
+        "                   at 10 bits, 4:2:0, keeping its EXIF and XMP\n"
+        "  --quality <1-100>\n"
+        "                   AVIF only: quality of the SDR base image (default 80)\n"
         "  --cgamut <0|1|2> HDR color gamut: 0 Rec.709 (default), 1 P3, 2 Rec.2020\n"
         "  --sgamut <0|1|2> SDR color gamut: 0 sRGB (default), 1 P3, 2 Rec.2020\n"
         "  --gainmap-quality <1-100>\n"
@@ -53,13 +58,16 @@ void printUsage(const char* argv0) {
         "                   losslessly. Without --hdr, only the JPEG is cropped\n"
         "  --version        print version (incl. linked libultrahdr) and exit\n"
         "  --help           print this help and exit\n",
-        kToolVersion, argv0);
+        kToolVersion, argv0, argv0);
 }
 
 void printVersion() {
     // UHDR_LIB_VERSION_STR comes from the linked libultrahdr header; printing it
     // confirms we are compiled against the vendored copy.
-    std::printf("uhdrtool %s (libultrahdr %s)\n", kToolVersion, UHDR_LIB_VERSION_STR);
+    char codecs[256];
+    avifCodecVersions(codecs);
+    std::printf("uhdrtool %s (libultrahdr %s, libavif %s [%s])\n", kToolVersion,
+                UHDR_LIB_VERSION_STR, avifVersion(), codecs);
 }
 
 bool readFile(const std::string& path, std::vector<uint8_t>& bytes) {
@@ -100,6 +108,8 @@ int main(int argc, char** argv) {
     bool neverDarker = false;
     double minAspect = 0.0;   // 0 = no limit
     double maxAspect = 0.0;
+    bool avif = false;
+    int avifQuality = 80;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -158,6 +168,24 @@ int main(int argc, char** argv) {
                 return 2;
             }
             (std::strcmp(a, "--min-aspect") == 0 ? minAspect : maxAspect) = r;
+        } else if (std::strcmp(a, "--format") == 0) {
+            const char* v = needValue("--format"); if (!v) return 2;
+            if (std::strcmp(v, "avif") == 0) avif = true;
+            else if (std::strcmp(v, "jpeg") == 0) avif = false;
+            else {
+                std::fprintf(stderr, "error: --format must be jpeg or avif (got '%s')\n", v);
+                return 2;
+            }
+        } else if (std::strcmp(a, "--quality") == 0) {
+            const char* v = needValue("--quality"); if (!v) return 2;
+            char* end = nullptr;
+            long q = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || q < 1 || q > 100) {
+                std::fprintf(stderr,
+                    "error: --quality must be an integer from 1 to 100 (got '%s')\n", v);
+                return 2;
+            }
+            avifQuality = static_cast<int>(q);
         } else if (std::strcmp(a, "--dump-raw") == 0) {
             const char* v = needValue("--dump-raw"); if (!v) return 2; dumpRawPath = v;
         } else if (std::strcmp(a, "--print-clamps") == 0) {
@@ -175,6 +203,46 @@ int main(int argc, char** argv) {
     if (minAspect > maxAspect) {
         std::fprintf(stderr, "error: --min-aspect is larger than --max-aspect\n");
         return 2;
+    }
+
+    if (avif) {
+        if (cropping) {
+            std::fprintf(stderr, "error: cropping is only available for JPEG output\n");
+            return 2;
+        }
+        if (sdrPath.empty() || outPath.empty()) {
+            std::fprintf(stderr, "error: --sdr and --out are required\n");
+            return 2;
+        }
+        std::string err;
+        uhdrtool::SdrImage sdr;
+        if (!uhdrtool::readSdrTiff16(sdrPath, sdr, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        uhdrtool::HdrImage hdr;
+        double peak = 1.0;
+        if (!hdrPath.empty()) {
+            if (!uhdrtool::readDirectHdrTiff(hdrPath, hdr, err)) {
+                std::fprintf(stderr, "error: %s\n", err.c_str());
+                return 1;
+            }
+            const uhdrtool::Clamps clamps = uhdrtool::computeClamps(hdr);
+            peak = clamps.peak_boost;
+            std::fprintf(stderr, "hdr: %dx%d, peak %.3f (%.2f stops)\n", hdr.width,
+                         hdr.height, clamps.peak_boost, clamps.stops);
+        }
+        uhdrtool::AvifOptions options;
+        options.quality = avifQuality;
+        options.gainmapQuality = gainmapQuality;
+        options.gainmapScale = gainmapScale;
+        if (!uhdrtool::encodeAvif(sdr, sgamut, hdrPath.empty() ? nullptr : &hdr, cgamut, peak,
+                                  options, outPath, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "wrote %s\n", outPath.c_str());
+        return 0;
     }
 
     if (hdrPath.empty() && cropping && !sdrPath.empty() && !outPath.empty()) {

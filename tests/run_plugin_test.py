@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from common import ROOT, TOOL, merge, srgb_encode, write_hdr_tiff
+from common import ROOT, TOOL, merge, srgb_encode, write_hdr_tiff, write_sdr_tiff16
 
 with tempfile.TemporaryDirectory() as d:
     d = Path(d)
@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory() as d:
                   "--cgamut", 1, "--sgamut", 1)
             icc = Image.open(d / "p3.jpg").info["icc_profile"]
             Image.open(base).save(d / "fixtures/sdr.jpg", quality=95, icc_profile=icc)
+            write_sdr_tiff16(d / "fixtures/sdr16.tif", srgb_encode(ramp))
     lua = os.environ.get("LUA", "lua5.1")
     raise SystemExit(subprocess.run(
         [lua, ROOT / "tests/test_plugin.lua", ROOT, d / "fixtures", d]).returncode)

@@ -15,3 +15,19 @@ available at the upstream URLs and in the fetched source under `build/_deps/`.
 - Built from source as a libultrahdr dependency (UHDR_BUILD_DEPS), version 3.1.0
 - License: IJG / BSD-style / zlib
 - Cloned by libultrahdr's own build (`ExternalProject_Add`, pinned to tag 3.1.0).
+
+## libavif
+- Upstream: https://github.com/AOMediaCodec/libavif
+- Pinned commit: c5240fc79fe5c2407e10afd35f5505ef6333ea49 (v1.4.2)
+- License: BSD-2-Clause
+- Fetched by CMake `FetchContent` — keep the pinned commit here in sync with
+  `CMakeLists.txt`.
+
+## libaom
+- Built from source as a libavif dependency (`AVIF_CODEC_AOM=LOCAL`), tag v3.14.1
+- License: BSD-2-Clause, plus the Alliance for Open Media Patent License 1.0
+  (https://aomedia.org/license/patent-license/)
+
+## libyuv
+- Built from source as a libavif dependency (`AVIF_LIBYUV=LOCAL`), pinned by libavif
+- License: BSD-3-Clause

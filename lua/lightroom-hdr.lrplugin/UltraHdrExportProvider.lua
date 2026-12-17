@@ -9,7 +9,11 @@ the normal Export settings (location, naming, JPEG quality, colour space, sizing
 metadata, watermark), so all of it is remembered and can be saved in a preset.
 For each photo the plugin then finds its HDR sibling (a virtual copy, or the
 original, with HDR on), renders that as a matching 32-bit TIFF and replaces the
-JPEG with the merged gain-map JPEG. The SDR image data is not re-encoded.
+rendered file with the merged one:
+  * JPEG: Lightroom renders the SDR JPEG and the gain map is added to it. The SDR
+    image data is not re-encoded.
+  * AVIF: Lightroom renders the SDR edit as a 16-bit TIFF, which uhdrtool encodes
+    to AVIF with the gain map, then deletes. File Settings shows TIFF meanwhile.
 
 ------------------------------------------------------------------------------]]
 
@@ -28,10 +32,13 @@ local bind = LrView.bind
 local provider = {}
 
 provider.hideSections     = { 'video' }
-provider.allowFileFormats = { 'JPEG' }
+-- TIFF is how AVIF output is rendered; the format choice keeps the two in step.
+provider.allowFileFormats = { 'JPEG', 'TIFF' }
 provider.canExportVideo   = false
 
 provider.exportPresetFields = {
+	{ key = 'uhdr_format',         default = 'jpeg' },   -- 'jpeg' or 'avif'
+	{ key = 'uhdr_avifQuality',    default = 80 },
 	{ key = 'uhdr_hdrColorSpace',  default = 'match' },
 	{ key = 'uhdr_gainmapQuality', default = 95 },
 	{ key = 'uhdr_gainmapScale',   default = 1 },
@@ -184,7 +191,28 @@ local function keepHdrOutputOff(props)
 	if props.LR_enableHDRDisplay then props.LR_enableHDRDisplay = false end
 end
 
+-- The format choice and File Settings' Image Format stay in step: AVIF output
+-- is rendered as a 16-bit TIFF first.
+local function formatChosen(props)
+	local avif = props.uhdr_format == 'avif'
+	local want = avif and 'TIFF' or 'JPEG'
+	if props.LR_format ~= want then props.LR_format = want end
+	if avif then
+		if props.LR_export_bitDepth ~= 16 then props.LR_export_bitDepth = 16 end
+		-- Instagram only takes JPEG, and the lossless crop is JPEG only.
+		if props.uhdr_instagramCrop then props.uhdr_instagramCrop = false end
+	end
+end
+
+local function fileFormatChanged(props)
+	local want = props.LR_format == 'TIFF' and 'avif' or 'jpeg'
+	if props.uhdr_format ~= want then props.uhdr_format = want end
+end
+
 function provider.startDialog(props)
+	props:addObserver('uhdr_format', formatChosen)
+	props:addObserver('LR_format', fileFormatChanged)
+	formatChosen(props)
 	props:addObserver('LR_export_colorSpace', checkColorSpace)
 	checkColorSpace(props)
 	props:addObserver('LR_enableHDRDisplay', keepHdrOutputOff)
@@ -198,14 +226,24 @@ end
 -- Lightroom renders the SDR half; make sure it really is a plain SDR JPEG even if
 -- HDR Output was left ticked by an earlier export.
 function provider.updateExportSettings(settings)
-	settings.LR_format               = 'JPEG'
+	if settings.uhdr_format == 'avif' then
+		settings.LR_format          = 'TIFF'
+		settings.LR_export_bitDepth = 16
+		-- Both spellings: Exporter.lua uses the second, the SDK docs the first.
+		settings.LR_tiff_compressionMethod = 'compressionMethod_None'
+		settings.LRtiff_compressionMethod  = 'compressionMethod_None'
+	else
+		settings.LR_format = 'JPEG'
+		if settings.uhdr_instagramCrop then applyInstagramSize(settings) end
+	end
 	settings.LR_enableHDRDisplay     = false
 	settings.LR_maximumCompatibility = false
-	if settings.uhdr_instagramCrop then applyInstagramSize(settings) end
 end
 
 function provider.sectionsForTopOfDialog(f, props)
 	local labelWidth = LrView.share 'uhdr_label'
+	local isAvif = bind { key = 'uhdr_format', transform = function(v) return v == 'avif' end }
+	local isJpeg = bind { key = 'uhdr_format', transform = function(v) return v ~= 'avif' end }
 	local function label(title)
 		return f:static_text { title = title, alignment = 'right', width = labelWidth }
 	end
@@ -221,6 +259,34 @@ function provider.sectionsForTopOfDialog(f, props)
 					.. "The HDR copy is rendered to match: same size, sharpening and watermark.",
 				width_in_chars = 60,
 				height_in_lines = 3,
+				fill_horizontal = 1,
+			},
+			f:row {
+				label "Format:",
+				f:popup_menu {
+					value = bind 'uhdr_format',
+					items = {
+						{ title = "UltraHDR JPEG (works everywhere)", value = 'jpeg' },
+						{ title = "AVIF with gain map (smaller, 10-bit)", value = 'avif' },
+					},
+				},
+			},
+			f:row {
+				label "AVIF quality:",
+				f:edit_field {
+					value = bind 'uhdr_avifQuality',
+					width_in_digits = 4, min = 1, max = 100, precision = 0,
+					enabled = isAvif,
+					tooltip = "Quality of the SDR image in the AVIF. The gain map has "
+						.. "its own quality below.",
+				},
+				f:static_text { title = "(1–100)", enabled = isAvif },
+			},
+			f:static_text {
+				title = "For AVIF, Lightroom first renders a 16-bit TIFF, so File Settings "
+					.. "shows TIFF. Only its Color Space applies.",
+				visible = isAvif,
+				width_in_chars = 60,
 				fill_horizontal = 1,
 			},
 			f:row {
@@ -242,8 +308,8 @@ function provider.sectionsForTopOfDialog(f, props)
 				f:edit_field {
 					value = bind 'uhdr_gainmapQuality',
 					width_in_digits = 4, min = 1, max = 100, precision = 0,
-					tooltip = "JPEG quality of the gain map only. The SDR image keeps "
-						.. "the Quality set under File Settings.",
+					tooltip = "Quality of the gain map only. For JPEG, the SDR image "
+						.. "keeps the Quality set under File Settings.",
 				},
 				f:static_text { title = "(1–100)" },
 			},
@@ -265,12 +331,13 @@ function provider.sectionsForTopOfDialog(f, props)
 				value = bind 'uhdr_plainIfNoHdr',
 			},
 			f:checkbox {
-				title = "Make it work on Instagram (1080 px wide, 3:4 to 1.91:1)",
+				title = "Make it work on Instagram (1080 px wide, 3:4 to 1.91:1; JPEG only)",
 				tooltip = "Resizes to 1080 px wide, center-crops anything taller than 3:4 "
 					.. "or wider than 1.91:1, and keeps the HDR version at least as "
 					.. "bright as the SDR one everywhere. Instagram shows the photo in SDR "
 					.. "if any part of the HDR version is darker.",
 				value = bind 'uhdr_instagramCrop',
+				enabled = isJpeg,
 			},
 			f:static_text {
 				title = "Image Sizing is set for Instagram. Untick this to get your own "
@@ -284,7 +351,12 @@ function provider.sectionsForTopOfDialog(f, props)
 			f:static_text {
 				title = "Limit File Size only applies to the SDR image. The gain map is "
 					.. "added afterwards, so the final file will be larger.",
-				visible = bind 'LR_jpeg_useLimitSize',
+				visible = bind {
+					keys = { 'LR_jpeg_useLimitSize', 'uhdr_format' },
+					operation = function(_, values)
+						return values.LR_jpeg_useLimitSize == true and values.uhdr_format ~= 'avif'
+					end,
+				},
 				width_in_chars = 60,
 				fill_horizontal = 1,
 			},
@@ -378,14 +450,35 @@ local function deleteIfPresent(path)
 	if path and LrFileUtils.exists(path) then LrFileUtils.delete(path) end
 end
 
+local function isAvif(props) return props.uhdr_format == 'avif' end
+
+-- Where the finished file goes. For JPEG that is the file Lightroom rendered. For
+-- AVIF it is the TIFF's name with the extension changed (in the same case), made
+-- unique unless Existing Files is set to overwrite.
+local function finalPath(sdrPath, props)
+	if not isAvif(props) then return sdrPath end
+	local ext = sdrPath:match('%.(%a+)$')
+	local path = LrPathUtils.removeExtension(sdrPath)
+		.. ((ext and ext == ext:upper()) and '.AVIF' or '.avif')
+	if LrFileUtils.exists(path) and props.LR_collisionHandling ~= 'overwrite' then
+		path = LrFileUtils.chooseUniqueFileName(path)
+	end
+	return path
+end
+
 -- Run uhdrtool with `spec` and replace `sdrPath` with its output. The tool writes
 -- next to the destination first, so a failure can't leave a half-written file
 -- under the final name. Returns ok, err.
 local function replaceWithOutput(sdrPath, spec, props, scratch)
+	local final = finalPath(sdrPath, props)
 	spec.sdr     = sdrPath
-	spec.out     = LrPathUtils.removeExtension(sdrPath) .. "_merging.jpg"
+	spec.out     = LrPathUtils.removeExtension(final) .. (isAvif(props) and "_merging.avif" or "_merging.jpg")
 	spec.logPath = LrPathUtils.child(scratch, "uhdrtool.log")
-	if props.uhdr_instagramCrop then
+	if isAvif(props) then
+		spec.format  = 'avif'
+		spec.quality = math.floor(tonumber(props.uhdr_avifQuality) or 80)
+		spec.sgamut  = ToolRunner.SGAMUT[props.LR_export_colorSpace]
+	elseif props.uhdr_instagramCrop then
 		spec.minAspect, spec.maxAspect = INSTAGRAM_MIN_ASPECT, INSTAGRAM_MAX_ASPECT
 		-- Instagram shows the photo in SDR if the gain map darkens anything.
 		if spec.hdr then spec.neverDarker = true end
@@ -399,7 +492,8 @@ local function replaceWithOutput(sdrPath, spec, props, scratch)
 	end
 
 	deleteIfPresent(sdrPath)
-	local moved, moveErr = LrFileUtils.move(spec.out, sdrPath)
+	if final ~= sdrPath then deleteIfPresent(final) end   -- AVIF, overwriting
+	local moved, moveErr = LrFileUtils.move(spec.out, final)
 	if not moved then
 		return false, "The finished file is at " .. spec.out .. " but couldn't be renamed. "
 			.. tostring(moveErr or "")
@@ -407,11 +501,11 @@ local function replaceWithOutput(sdrPath, spec, props, scratch)
 	return true
 end
 
--- Finish one photo in place: merge it with `hdrPhoto`, or just crop it if that is
--- false. Returns ok, err.
+-- Finish one photo: merge it with `hdrPhoto`. If that is false, write a plain
+-- AVIF, crop the JPEG for Instagram, or leave the JPEG as it is. Returns ok, err.
 local function finishPhoto(sdrPath, hdrPhoto, props, binary, scratch)
 	if not hdrPhoto then
-		if not props.uhdr_instagramCrop then return true end
+		if not (isAvif(props) or props.uhdr_instagramCrop) then return true end
 		return replaceWithOutput(sdrPath, { binary = binary }, props, scratch)
 	end
 
@@ -421,7 +515,7 @@ local function finishPhoto(sdrPath, hdrPhoto, props, binary, scratch)
 
 	local carried = {}
 	for _, key in ipairs(CARRIED_KEYS) do carried[key] = props[key] end
-	if props.uhdr_instagramCrop then applyInstagramSize(carried) end
+	if props.uhdr_instagramCrop and not isAvif(props) then applyInstagramSize(carried) end
 
 	local tiff, exportErr = Exporter.exportHdrTiff(hdrPhoto, "hdr", hdrSpace, nil,
 		{ dir = scratch, settings = carried })
@@ -439,13 +533,14 @@ local function finishPhoto(sdrPath, hdrPhoto, props, binary, scratch)
 	}, props, scratch)
 end
 
--- Keep the SDR render after a failure, but under a name that says what it is.
+-- Keep the SDR render (JPEG, or the 16-bit TIFF for AVIF) after a failure, but
+-- under a name that says what it is.
 local function setAsideSdr(path)
 	if not LrFileUtils.exists(path) then return "" end
 	local aside = LrFileUtils.chooseUniqueFileName(
-		LrPathUtils.removeExtension(path) .. "_SDR-only.jpg")
+		LrPathUtils.removeExtension(path) .. "_SDR-only" .. (path:match('%.[^./]*$') or ".jpg"))
 	if LrFileUtils.move(path, aside) then
-		return "\nThe SDR JPEG was kept as " .. LrPathUtils.leafName(aside) .. "."
+		return "\nThe SDR render was kept as " .. LrPathUtils.leafName(aside) .. "."
 	end
 	return ""
 end

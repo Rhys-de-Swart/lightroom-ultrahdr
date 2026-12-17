@@ -2,13 +2,17 @@
 
     cmake --build build --target uhdrtool uhdrdecode && python3 tests/test_tool.py
 """
+import struct
 import tempfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from common import decode_hdr, error_in_stops, merge, srgb_encode, write_hdr_tiff
+from PIL import Image as PILImage
+
+from common import (decode_avif, decode_hdr, error_in_stops, merge, srgb_encode,
+                    write_hdr_tiff, write_sdr_tiff16)
 
 
 def scene(w, h):
@@ -52,6 +56,53 @@ def check(w, h, want, crop=False, subsampling=0, progressive=False):
               f"p99 {np.percentile(err, 99):.3f}")
 
 
+def check_avif(w, h, gamut=0, scale=1, hdr_too=True):
+    """AVIF output: the SDR base is re-encoded, so it is checked for closeness, not
+    equality. EXIF (including GPS) and XMP must come through, without the TIFF's
+    own structure tags or Orientation. An ICC profile must not: libavif won't
+    apply a gain map to an image that has one."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        sdr, hdr = scene(w, h)
+        xmp = b'<x:xmpmeta xmlns:x="adobe:ns:meta/">uhdrtool-test</x:xmpmeta>'
+        rational = lambda *v: b"".join(struct.pack("<II", n, 1) for n in v)
+        exif = [(271, 2, b"TestCam\0"), (306, 2, b"2026:12:05 10:20:30\0"),
+                (34665, "ifd", [(36867, 2, b"2026:12:05 10:20:30\0"), (33434, 5, rational(1))]),
+                (34853, "ifd", [(1, 2, b"S\0"), (2, 5, rational(33, 55, 12))])]
+        write_sdr_tiff16(d / "s.tif", srgb_encode(sdr), xmp=xmp, exif=exif)
+        write_hdr_tiff(d / "h.tif", hdr)
+        args = ["--format", "avif", "--sdr", d / "s.tif", "--out", d / "o.avif",
+                "--sgamut", gamut, "--cgamut", gamut, "--gainmap-scale", scale]
+        merge(*args, *(["--hdr", d / "h.tif"] if hdr_too else []))
+
+        facts, base, out_hdr = decode_avif(d / "o.avif", d)
+        assert (int(facts["width"]), int(facts["height"])) == (w, h)
+        assert facts["depth"] == "10" and facts["icc"] == "0" and int(facts["xmp"]) == len(xmp)
+        tags = PILImage.Exif()
+        tags.load(facts["exif"])
+        assert tags[271] == "TestCam" and tags[306] == "2026:12:05 10:20:30", dict(tags)
+        assert not {256, 257, 273, 274, 279} & set(tags), sorted(tags)
+        assert tags.get_ifd(0x8769)[36867] == "2026:12:05 10:20:30"
+        gps = tags.get_ifd(0x8825)
+        assert gps[1] == "S" and [float(v) for v in gps[2]] == [33, 55, 12], gps
+        sdr_err = np.abs(base - srgb_encode(sdr))
+        assert sdr_err.mean() < .01 and np.percentile(sdr_err, 99) < .04, \
+            f"AVIF SDR off by {sdr_err.mean():.4f} (p99 {np.percentile(sdr_err, 99):.4f})"
+        size = (d / "o.avif").stat().st_size
+        if not hdr_too:
+            assert facts["gainmap"] == "0"
+            print(f"ok  AVIF {w}x{h} plain  SDR error {sdr_err.mean():.4f}  {size // 1024} KB")
+            return
+        assert facts["gainmap"] == "1"
+        assert int(facts["gainmap_width"]) == (w + scale // 2) // scale
+        err = error_in_stops(out_hdr, hdr)
+        assert err.mean() < .05 and np.percentile(err, 99) < .2, \
+            f"AVIF {w}x{h}: HDR off by {err.mean():.3f} stops (p99 {np.percentile(err, 99):.3f})"
+        print(f"ok  AVIF {w}x{h} gamut {gamut} scale {scale}  SDR error {sdr_err.mean():.4f}  "
+              f"HDR error {err.mean():.3f} stops, p99 {np.percentile(err, 99):.3f}  "
+              f"headroom {float(facts['alternate_headroom']):.2f}  {size // 1024} KB")
+
+
 def check_never_darker(w, h):
     """--never-darker: no gain-map value below 1, so HDR is never darker than SDR,
     and the HDR still matches wherever the edit was brighter."""
@@ -93,4 +144,12 @@ check(1077, 1613, (1077, 1436), crop=True, subsampling=2)
 check(1080, 1350, (1080, 1350), crop=True)
 check(1080, 720, (1080, 720), crop=True)
 check(1080, 400, (764, 400), crop=True, subsampling=2)
+check_avif(1200, 800)
+check_avif(1200, 800, gamut=1)
+check_avif(1201, 799, scale=4)
+check_avif(640, 480, hdr_too=False)
+with tempfile.TemporaryDirectory() as d:
+    r = merge("--format", "avif", "--sdr", Path(d) / "s.tif", "--out", Path(d) / "o.avif",
+              "--min-aspect", .75, ok=False)
+    assert r.returncode == 2 and "only available for JPEG" in r.stderr
 print("all passed")

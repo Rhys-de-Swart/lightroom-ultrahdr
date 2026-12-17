@@ -71,9 +71,13 @@ local provider = require 'UltraHdrExportProvider'
 local OUT = TMP .. '/out'
 
 -- Export `photos`; returns what Lightroom would report and the files produced.
-local function export(photos, overrides)
+-- `existing` names files to put in the destination folder first.
+local function export(photos, overrides, existing)
 	messages, hdrExports = {}, {}
 	os.execute(('rm -rf %s %s; mkdir -p %s %s'):format(q(OUT), q(TMP .. '/temp'), q(OUT), q(TMP .. '/temp')))
+	for _, name in ipairs(existing or {}) do
+		local f = io.open(OUT .. '/' .. name, 'w') f:write('old') f:close()
+	end
 	local settings = { LR_export_colorSpace = 'DisplayP3', LR_enableHDRDisplay = true }
 	for _, f in ipairs(provider.exportPresetFields) do settings[f.key] = f.default end
 	for k, v in pairs(overrides or {}) do settings[k] = v end
@@ -103,8 +107,9 @@ local function export(photos, overrides)
 				if not p then return end
 				return i, { photo = p,
 					waitForRender = function()
-						local o = OUT .. '/' .. p.name .. '.jpg'
-						os.execute('cp ' .. q(FIX .. '/sdr.jpg') .. ' ' .. q(o))
+						local tiff = settings.LR_format == 'TIFF'
+						local o = OUT .. '/' .. p.name .. (tiff and '.tif' or '.jpg')
+						os.execute('cp ' .. q(FIX .. (tiff and '/sdr16.tif' or '/sdr.jpg')) .. ' ' .. q(o))
 						return true, o
 					end,
 					uploadFailed = function(_, m) failures[#failures + 1] = m end }
@@ -115,7 +120,9 @@ local function export(photos, overrides)
 	local files = {}
 	local pipe = io.popen('ls ' .. q(OUT))
 	for name in pipe:lines() do
-		files[name] = read(OUT .. '/' .. name):find('hdrgm:Version', 1, true) and 'merged' or 'plain'
+		local data = read(OUT .. '/' .. name)
+		files[name] = (data:find('hdrgm:Version', 1, true) or data:find('tmap', 1, true))
+			and 'merged' or 'plain'
 	end
 	pipe:close()
 	local left = io.popen('ls ' .. q(TMP .. '/temp') .. ' | wc -l'):read('*n')
@@ -181,6 +188,38 @@ test('Instagram option keeps the HDR from being darker than the SDR', function()
 	assert(toolCommands({ uhdr_instagramCrop = true }):find('--never-darker', 1, true))
 	assert(not toolCommands({}):find('--never-darker', 1, true))
 end)
+local aAvif = a.name .. '.avif'
+test('AVIF: Lightroom renders a 16-bit TIFF', function()
+	local s = { uhdr_format = 'avif', LR_format = 'JPEG', LR_export_bitDepth = 8 }
+	provider.updateExportSettings(s)
+	assert(s.LR_format == 'TIFF' and s.LR_export_bitDepth == 16)
+	assert(s.LR_tiff_compressionMethod == 'compressionMethod_None')
+end)
+test('AVIF: the merged file replaces the TIFF', function()
+	local f = export({ a }, { uhdr_format = 'avif' })
+	assert(f[aAvif] == 'merged' and count(f) == 1)
+	assert(hdrExports[1].LR_export_colorSpace == 'p3_hdr')
+end)
+test('AVIF: plain AVIF when there is no HDR copy', function()
+	local f = export({ lone }, { uhdr_format = 'avif', uhdr_plainIfNoHdr = true })
+	assert(f['Lone.avif'] == 'plain' and count(f) == 1)
+end)
+test('AVIF: the Instagram option is ignored', function()
+	local f = export({ a }, { uhdr_format = 'avif', uhdr_instagramCrop = true })
+	assert(f[aAvif] == 'merged' and hdrExports[1].LR_size_maxWidth ~= 1080)
+end)
+test('AVIF: an existing file is kept unless overwriting', function()
+	local f = export({ a }, { uhdr_format = 'avif' }, { aAvif })
+	assert(f[aAvif] == 'plain' and f[a.name .. '-2.avif'] == 'merged')
+	f = export({ a }, { uhdr_format = 'avif', LR_collisionHandling = 'overwrite' }, { aAvif })
+	assert(f[aAvif] == 'merged' and count(f) == 1)
+end)
+test('AVIF: a failed merge keeps the TIFF', function()
+	local f, failures = export({ small }, { uhdr_format = 'avif' })
+	assert(f['Small_SDR-only.tif'] == 'plain' and count(f) == 1)
+	assert(failures[1]:find('dimension mismatch'))
+end)
+
 -- A property table that calls observers when a value changes, like Lightroom's.
 local function dialogProps(values)
 	local store, observers = {}, {}
@@ -261,6 +300,16 @@ test('opening the dialog clears a leftover Instagram size', function()
 		LR_size_maxWidth = 1080, LR_size_maxHeight = 8000 } do leftover[k] = v end
 	local p = dialogProps(leftover)
 	assert(p.LR_size_doConstrain == false)
+end)
+test('choosing AVIF switches File Settings to TIFF and unticks Instagram', function()
+	local p = dialogProps(MY_SIZE)
+	assert(p.LR_format == 'JPEG')
+	p.uhdr_instagramCrop = true
+	p.uhdr_format = 'avif'
+	assert(p.LR_format == 'TIFF' and p.LR_export_bitDepth == 16 and p.uhdr_instagramCrop == false)
+	for k, v in pairs(MY_SIZE) do assert(p[k] == v, k) end
+	p.LR_format = 'JPEG'
+	assert(p.uhdr_format == 'jpeg')
 end)
 test('a preset with Instagram ticked shows its size', function()
 	local p = dialogProps { uhdr_instagramCrop = true }
