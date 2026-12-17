@@ -93,7 +93,8 @@ Tick **Make it work on Instagram** (JPEG only). The plugin then:
 
 In our tests, HDR survived when the file was **uploaded from a web browser on a computer**
 and viewed in the Instagram phone app. Upload at the original ratio: cropping or
-adding a filter in Instagram removes the HDR. Instagram on the web shows SDR only.
+adding a filter in Instagram removes the HDR. Instagram on the web shows SDR only. [RESEARCH.md](RESEARCH.md)
+has the details of what Instagram accepts.
 
 ### The older menu command
 
@@ -140,5 +141,6 @@ uhdrtool --hdr input.tif --sdr input.jpg --out result.jpg
 | `licenses/`       | third-party attribution (`NOTICE.md`)                       |
 | `.github/`        | CI: build, package the bundle, publish on tag               |
 | `images/`        | sample images for this readme page              |
+| `RESEARCH.md`     | what we found out: Instagram's requirements, gain-map range, AVIF, Lightroom quirks |
 
 
