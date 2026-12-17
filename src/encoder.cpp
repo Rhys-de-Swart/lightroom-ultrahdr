@@ -20,6 +20,7 @@ constexpr double kPqMaxNits = 10000.0;     // SMPTE ST 2084 ceiling
 // keep a few near-black outliers from using up the map's 8 bits. The limits must
 // not come from the HDR peak: a highlight that is dark in the SDR edit needs a
 // ratio well above the peak, and a minimum below 1 is what lets HDR be darker.
+// In most photos a few near-black pixels reach the minimum whatever the edit.
 constexpr float kMinContentBoost = 1.0f / 8.0f;   // -3 stops
 constexpr float kMaxContentBoost = 16.0f;         // +4 stops
 
@@ -132,7 +133,7 @@ Clamps computeClamps(const HdrImage& img, double percentile, double margin) {
 
 bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
                     const std::vector<uint8_t>& sdrJpeg, int hdrCgamut, int sdrCgamut,
-                    int gainmapQuality, int gainmapScale,
+                    int gainmapQuality, int gainmapScale, bool neverDarker,
                     const std::string& outPath, std::string& error) {
     // Dimension precondition (design E1): the SDR JPEG and HDR buffer come from
     // the same photo and must match. Surface a mismatch as an actionable error
@@ -202,7 +203,7 @@ bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
     e = uhdr_enc_set_compressed_image(enc, &sdr, UHDR_SDR_IMG);
     if (e.error_code != UHDR_CODEC_OK) return fail("set SDR compressed image", e);
     e = uhdr_enc_set_min_max_content_boost(
-        enc, kMinContentBoost, std::max(kMaxContentBoost, static_cast<float>(clamps.K)));
+        enc, neverDarker ? 1.0f : kMinContentBoost, std::max(kMaxContentBoost, static_cast<float>(clamps.K)));
     if (e.error_code != UHDR_CODEC_OK) return fail("set min/max content boost", e);
     e = uhdr_enc_set_target_display_peak_brightness(enc, static_cast<float>(clamps.L));
     if (e.error_code != UHDR_CODEC_OK) return fail("set target display peak brightness", e);

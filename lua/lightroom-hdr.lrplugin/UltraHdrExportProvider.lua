@@ -265,12 +265,18 @@ function provider.sectionsForTopOfDialog(f, props)
 				value = bind 'uhdr_plainIfNoHdr',
 			},
 			f:checkbox {
-				title = "Crop and resize for Instagram (1080 px wide, 3:4 to 1.91:1)",
+				title = "Make it work on Instagram (1080 px wide, 3:4 to 1.91:1)",
+				tooltip = "Resizes to 1080 px wide, center-crops anything taller than 3:4 "
+					.. "or wider than 1.91:1, and keeps the HDR version at least as "
+					.. "bright as the SDR one everywhere. Instagram shows the photo in SDR "
+					.. "if any part of the HDR version is darker.",
 				value = bind 'uhdr_instagramCrop',
 			},
 			f:static_text {
 				title = "Image Sizing is set for Instagram. Untick this to get your own "
-					.. "sizing back, or change Image Sizing to use it instead.",
+					.. "sizing back, or change Image Sizing to use it instead. Areas "
+					.. "where the HDR copy is darker than the SDR edit show at SDR "
+					.. "brightness.",
 				visible = bind 'uhdr_instagramCrop',
 				width_in_chars = 60,
 				fill_horizontal = 1,
@@ -381,6 +387,8 @@ local function replaceWithOutput(sdrPath, spec, props, scratch)
 	spec.logPath = LrPathUtils.child(scratch, "uhdrtool.log")
 	if props.uhdr_instagramCrop then
 		spec.minAspect, spec.maxAspect = INSTAGRAM_MIN_ASPECT, INSTAGRAM_MAX_ASPECT
+		-- Instagram shows the photo in SDR if the gain map darkens anything.
+		if spec.hdr then spec.neverDarker = true end
 	end
 
 	local result = ToolRunner.run(spec)

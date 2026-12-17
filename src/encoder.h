@@ -32,10 +32,12 @@ Clamps computeClamps(const HdrImage& img, double percentile = 99.9, double margi
 // enum values (0/1/2 and 0/1). `sdrJpeg` is passed through untouched. Registers both
 // intents, sets K/L, the gain-map JPEG quality (1-100) and the gain-map downscale
 // factor (1-128), encodes, and writes the gain-map JPEG to `outPath`.
-// Returns true on success; on failure fills `error`.
+// `neverDarker` limits the gain map to ratios of 1 and above, so the HDR rendition is
+// never darker than the SDR one; Instagram drops HDR from files whose minimum is
+// below 1. Returns true on success; on failure fills `error`.
 bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
                     const std::vector<uint8_t>& sdrJpeg, int hdrCgamut, int sdrCgamut,
-                    int gainmapQuality, int gainmapScale,
+                    int gainmapQuality, int gainmapScale, bool neverDarker,
                     const std::string& outPath, std::string& error);
 
 }  // namespace uhdrtool

@@ -44,6 +44,9 @@ void printUsage(const char* argv0) {
         "  --gainmap-scale <1-128>\n"
         "                   store the gain map downscaled by this factor per dimension\n"
         "                   (default 1 = full res, 2 = half, 4 = quarter); gain map only\n"
+        "  --never-darker   keep the HDR rendition at least as bright as the SDR one\n"
+        "                   everywhere. Instagram drops HDR from files whose gain map\n"
+        "                   would darken anything\n"
         "  --min-aspect <r>, --max-aspect <r>\n"
         "                   center-crop both images so width/height is within these\n"
         "                   limits (e.g. 0.75 and 1.91); the SDR JPEG is cropped\n"
@@ -94,6 +97,7 @@ int main(int argc, char** argv) {
     int sgamut = 0;  // sRGB
     int gainmapQuality = 95;  // libultrahdr's own gain-map default
     int gainmapScale = 1;     // full resolution, libultrahdr's default
+    bool neverDarker = false;
     double minAspect = 0.0;   // 0 = no limit
     double maxAspect = 0.0;
 
@@ -143,6 +147,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             gainmapScale = static_cast<int>(s);
+        } else if (std::strcmp(a, "--never-darker") == 0) {
+            neverDarker = true;
         } else if (std::strcmp(a, "--min-aspect") == 0 || std::strcmp(a, "--max-aspect") == 0) {
             const char* v = needValue(a); if (!v) return 2;
             char* end = nullptr;
@@ -267,7 +273,7 @@ int main(int argc, char** argv) {
 
     // --- encode (scenario 3): fuse HDR buffer + SDR JPEG -> gain-map JPEG -----
     if (!uhdrtool::encodeUltraHdr(hdr, clamps, sdrJpeg, cgamut, sgamut, gainmapQuality,
-                                  gainmapScale, outPath, err)) {
+                                  gainmapScale, neverDarker, outPath, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }

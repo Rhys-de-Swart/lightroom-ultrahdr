@@ -38,7 +38,7 @@ ToolRunner.SGAMUT = { ["sRGB"] = 0, ["DisplayP3"] = 1, ["Rec2020"] = 2 }
 Build the command string.
   spec = { binary=, hdr=, sdr=, out=, cgamut=<int?>, sgamut=<int?>, gainmapQuality=<int?>,
            gainmapScale=<int?>, minAspect=<number?>, maxAspect=<number?>,
-           logPath=<file for the tool's output?> }
+           neverDarker=<bool?>, logPath=<file for the tool's output?> }
   Leave out `hdr` to only crop the SDR JPEG.
 ]]
 function ToolRunner.buildCommand(spec)
@@ -63,6 +63,7 @@ function ToolRunner.buildCommand(spec)
 	if spec.maxAspect then
 		parts[#parts + 1] = "--max-aspect"; parts[#parts + 1] = string.format("%.4f", spec.maxAspect)
 	end
+	if spec.neverDarker then parts[#parts + 1] = "--never-darker" end
 	if spec.logPath then
 		parts[#parts + 1] = ">"; parts[#parts + 1] = quote(spec.logPath)
 		parts[#parts + 1] = "2>&1"

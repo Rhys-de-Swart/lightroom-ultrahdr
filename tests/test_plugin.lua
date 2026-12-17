@@ -168,6 +168,19 @@ test('Instagram option sizes both renders', function()
 	assert(f[aFile] == 'merged' and f['Lone.jpg'] == 'plain')
 	assert(hdrExports[1].LR_size_maxWidth == 1080 and hdrExports[1].LR_size_resizeType == 'wh')
 end)
+-- Instagram shows the photo in SDR if the gain map darkens anything.
+local function toolCommands(overrides)
+	local commands, execute = {}, sdk.LrTasks.execute
+	sdk.LrTasks.execute = function(c) commands[#commands + 1] = c return execute(c) end
+	local f = export({ a }, overrides)
+	sdk.LrTasks.execute = execute
+	assert(f[aFile] == 'merged')
+	return table.concat(commands, '\n')
+end
+test('Instagram option keeps the HDR from being darker than the SDR', function()
+	assert(toolCommands({ uhdr_instagramCrop = true }):find('--never-darker', 1, true))
+	assert(not toolCommands({}):find('--never-darker', 1, true))
+end)
 -- A property table that calls observers when a value changes, like Lightroom's.
 local function dialogProps(values)
 	local store, observers = {}, {}

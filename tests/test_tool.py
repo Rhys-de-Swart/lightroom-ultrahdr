@@ -52,7 +52,40 @@ def check(w, h, want, crop=False, subsampling=0, progressive=False):
               f"p99 {np.percentile(err, 99):.3f}")
 
 
+def check_never_darker(w, h):
+    """--never-darker: no gain-map value below 1, so HDR is never darker than SDR,
+    and the HDR still matches wherever the edit was brighter."""
+    import re
+    from common import srgb_decode
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        sdr, hdr = scene(w, h)
+        Image.fromarray((srgb_encode(sdr) * 255 + .5).astype("u1")).save(d / "s.jpg", quality=95)
+        write_hdr_tiff(d / "h.tif", hdr)
+        mins = {}
+        for name, flags in (("default", []), ("never", ["--never-darker"])):
+            merge("--hdr", d / "h.tif", "--sdr", d / "s.jpg", "--out", d / f"{name}.jpg", *flags)
+            xmp = (d / f"{name}.jpg").read_bytes()
+            found = re.findall(rb'hdrgm:GainMapMin="([-0-9.e]+)"', xmp) or \
+                re.findall(rb'<hdrgm:GainMapMin>([-0-9.e]+)<', xmp)
+            assert found, f"{name}: GainMapMin not found"
+            mins[name] = min(float(v) for v in found)
+        assert mins["default"] < 0, f"scene should need a negative minimum, got {mins['default']}"
+        assert mins["never"] >= 0, f"--never-darker wrote GainMapMin {mins['never']}"
+
+        sdr_lin = srgb_decode(np.asarray(Image.open(d / "s.jpg").convert("RGB")) / 255)
+        want = np.maximum(hdr, sdr_lin)
+        got = decode_hdr(d / "never.jpg", (w, h), d)
+        assert (got >= sdr_lin * .97 - .002).mean() > .999, "HDR darker than SDR somewhere"
+        err = error_in_stops(got, want)
+        assert err.mean() < .04 and np.percentile(err, 99) < .12, \
+            f"never-darker: HDR off by {err.mean():.3f} stops (p99 {np.percentile(err, 99):.3f})"
+        print(f"ok  never-darker {w}x{h}  GainMapMin {mins['default']:.2f} -> {mins['never']:.2f}  "
+              f"HDR error vs brighter-of-both {err.mean():.3f} stops")
+
+
 check(1200, 800, (1200, 800))
+check_never_darker(1200, 800)
 for ss in (0, 1, 2):
     check(1080, 1620, (1080, 1440), crop=True, subsampling=ss)
 check(1080, 1620, (1080, 1440), crop=True, subsampling=2, progressive=True)
