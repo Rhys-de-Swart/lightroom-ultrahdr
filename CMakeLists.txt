@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.15)
+# Oldest macOS the tool runs on; must be set before project(). libultrahdr builds
+# libjpeg-turbo as a separate project that doesn't get this setting, so release
+# builds also export MACOSX_DEPLOYMENT_TARGET (see .github/workflows/build.yml).
+set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 project(uhdrtool VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)

@@ -19,8 +19,24 @@ while Lightroom **does** have .jpg hdr support with gainmap, this plugin is mean
 
 ## Installation
 
-Download the latest .zip from the  [Releases](../../releases) page, unzip it, and add it in Lightroom via
+Download the latest .zip for your system from the [Releases](../../releases) page, unzip it, and add it in Lightroom via
 **File ▸ Plug-in Manager ▸ Add**.
+
+| System | Status |
+|---|---|
+| macOS 13 or later, Apple Silicon | Used and tested. Intel Macs are not supported. |
+| Windows | Builds, but **completely untested** in Lightroom. |
+
+**macOS: the plugin is not notarized.** It isn't signed with an Apple Developer ID, so
+macOS blocks its `uhdrtool` helper when Lightroom tries to run it from a downloaded
+zip. After unzipping, run this once in Terminal (adjust the path to where you put it):
+
+```bash
+xattr -dr com.apple.quarantine ~/Downloads/lightroom-hdr.lrplugin
+```
+
+This removes the "downloaded from the internet" mark from the plugin folder. Only do
+it for a copy you downloaded from this repository's Releases page.
 
 
 ## Usage
@@ -49,8 +65,10 @@ cmake -B build
 cmake --build build --config Release --target uhdrtool
 ```
 
-That produces `build/Release/uhdrtool.exe` and copies it into the plugin bundle
-at `lua/lightroom-hdr.lrplugin/bin/win/` automatically.
+That produces `uhdrtool` (`build/Release/uhdrtool.exe` on Windows) and copies it
+into the plugin bundle at `lua/lightroom-hdr.lrplugin/bin/mac/` or `bin/win/`
+automatically. On macOS, `brew install cmake nasm` covers the prerequisites. Building
+it yourself needs no quarantine step.
 
 `uhdrtool` on its own:
 
