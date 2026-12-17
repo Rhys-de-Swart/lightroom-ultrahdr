@@ -22,6 +22,7 @@ local LrBinding       = import 'LrBinding'
 local LrDialogs       = import 'LrDialogs'
 local LrFunctionContext = import 'LrFunctionContext'
 local LrPathUtils     = import 'LrPathUtils'
+local LrPrefs         = import 'LrPrefs'
 
 local SettingsDialog = {}
 
@@ -39,6 +40,12 @@ local GAINMAP_SCALES = {
 	{ title = "Full (1×)",    value = 1 },
 	{ title = "Half (2×)",    value = 2 },
 	{ title = "Quarter (4×)", value = 4 },
+}
+
+-- Choices carried over to the next run (stored in the plugin's preferences).
+local REMEMBERED = {
+	"hdrColorSpace", "sdrColorSpace", "resizeOn", "resizeShortEdge",
+	"gainmapQuality", "gainmapScale",
 }
 
 local GUIDANCE =
@@ -74,6 +81,12 @@ function SettingsDialog.present(ctx, hdrPhoto, sdrPhoto, defaultOut)
 	props.resizeShortEdge = 500
 	props.gainmapQuality  = 95
 	props.gainmapScale    = 1
+
+	-- Start from the last run's choices.
+	local prefs = LrPrefs.prefsForPlugin()
+	for _, key in ipairs(REMEMBERED) do
+		if prefs[key] ~= nil then props[key] = prefs[key] end
+	end
 
 	local contents = f:column {
 		bind_to_object = props,
@@ -194,6 +207,11 @@ function SettingsDialog.present(ctx, hdrPhoto, sdrPhoto, defaultOut)
 			"Enter a whole number from 1 to 100 for the gain map quality.",
 			"warning")
 		return { run = false }
+	end
+
+	for _, key in ipairs(REMEMBERED) do prefs[key] = props[key] end
+	if props.outPath and props.outPath ~= "" then
+		prefs.lastOutDir = LrPathUtils.parent(props.outPath)
 	end
 
 	return {

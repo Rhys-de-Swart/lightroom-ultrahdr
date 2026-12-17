@@ -43,6 +43,15 @@ function Exporter.scratchDir()
 	return dir
 end
 
+-- A fresh, uniquely named temp folder for one Export-dialog run. Kept apart from
+-- scratchDir() because the menu command wipes that one whenever it starts.
+function Exporter.newScratchDir()
+	local dir = LrFileUtils.chooseUniqueFileName(LrPathUtils.child(
+		LrPathUtils.getStandardFilePath('temp'), Exporter.SCRATCH_FOLDER_NAME .. "-export"))
+	LrFileUtils.createAllDirectories(dir)
+	return dir
+end
+
 -- Common export-and-wait. `settings` must include LR_format and destination.
 -- Returns renderedPath, err.
 local function exportOne(photo, settings)
@@ -99,13 +108,17 @@ end
 Export the HDR rendition as a 32-bit float HDR TIFF.
   hdrColorSpace : key into Exporter.HDR_COLORSPACE (default "sRGB_hdr")
   shortEdgePx   : optional positive short-edge resize in pixels (nil = full res)
+  opts          : optional { dir = <folder>, settings = <extra LR_* settings> };
+                  the fixed HDR TIFF settings below always win over `settings`
 Returns path, err.
 ]]
-function Exporter.exportHdrTiff(photo, basename, hdrColorSpace, shortEdgePx)
-	local dir = Exporter.scratchDir()
+function Exporter.exportHdrTiff(photo, basename, hdrColorSpace, shortEdgePx, opts)
+	opts = opts or {}
+	local dir = opts.dir or Exporter.scratchDir()
 	local cs  = Exporter.HDR_COLORSPACE[hdrColorSpace or "sRGB_hdr"] or "sRGB_hdr"
 
 	local settings = baseSettings(dir, basename)
+	for k, v in pairs(opts.settings or {}) do settings[k] = v end
 	settings.LR_format                = "TIFF"
 	settings.LR_export_bitDepth       = 32
 	settings.LR_enableHDRDisplay      = true

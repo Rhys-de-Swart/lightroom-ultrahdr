@@ -131,26 +131,14 @@ Clamps computeClamps(const HdrImage& img, double percentile, double margin) {
 }
 
 bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
-                    const std::string& sdrJpegPath, int hdrCgamut, int sdrCgamut,
+                    const std::vector<uint8_t>& sdrJpeg, int hdrCgamut, int sdrCgamut,
                     int gainmapQuality, int gainmapScale,
                     const std::string& outPath, std::string& error) {
-    // --- read the SDR JPEG bytes (passed through untouched; never decoded) ---
-    std::FILE* jf = std::fopen(sdrJpegPath.c_str(), "rb");
-    if (!jf) { error = "cannot open SDR JPEG '" + sdrJpegPath + "'"; return false; }
-    std::fseek(jf, 0, SEEK_END);
-    long jsize = std::ftell(jf);
-    std::fseek(jf, 0, SEEK_SET);
-    if (jsize <= 0) { std::fclose(jf); error = "SDR JPEG is empty"; return false; }
-    std::vector<uint8_t> jpeg(static_cast<size_t>(jsize));
-    size_t jgot = std::fread(jpeg.data(), 1, jpeg.size(), jf);
-    std::fclose(jf);
-    if (jgot != jpeg.size()) { error = "short read on SDR JPEG"; return false; }
-
     // Dimension precondition (design E1): the SDR JPEG and HDR buffer come from
     // the same photo and must match. Surface a mismatch as an actionable error
     // rather than letting it fail opaquely inside libultrahdr.
     int sw = 0, sh = 0;
-    if (jpegDimensions(jpeg, sw, sh)) {
+    if (jpegDimensions(sdrJpeg, sw, sh)) {
         if (sw != hdr.width || sh != hdr.height) {
             char buf[160];
             std::snprintf(buf, sizeof(buf),
@@ -187,9 +175,9 @@ bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
     // --- SDR compressed descriptor (E3) --------------------------------------
     uhdr_compressed_image_t sdr;
     std::memset(&sdr, 0, sizeof(sdr));
-    sdr.data = jpeg.data();
-    sdr.data_sz = jpeg.size();
-    sdr.capacity = jpeg.size();
+    sdr.data = const_cast<uint8_t*>(sdrJpeg.data());
+    sdr.data_sz = sdrJpeg.size();
+    sdr.capacity = sdrJpeg.size();
     sdr.cg = gamutFromInt(sdrCgamut);  // 0 sRGB(BT.709) / 1 P3 / 2 Rec.2020(BT.2100)
     sdr.ct = UHDR_CT_UNSPECIFIED;   // JPEG carries its own transfer
     sdr.range = UHDR_CR_UNSPECIFIED;

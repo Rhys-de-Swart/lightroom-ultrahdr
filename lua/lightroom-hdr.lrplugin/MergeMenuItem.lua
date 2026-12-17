@@ -25,6 +25,7 @@ local LrTasks           = import 'LrTasks'
 local LrDialogs         = import 'LrDialogs'
 local LrFileUtils       = import 'LrFileUtils'
 local LrPathUtils       = import 'LrPathUtils'
+local LrPrefs           = import 'LrPrefs'
 
 local RenditionClassifier = require 'RenditionClassifier'
 local Exporter            = require 'Exporter'
@@ -57,7 +58,10 @@ end
 local function defaultOutPath(sdrPhoto)
 	local name = sdrPhoto:getFormattedMetadata('fileName') or "ultrahdr"
 	local stem = LrPathUtils.removeExtension(name)
-	local dir  = LrPathUtils.getStandardFilePath('pictures')
+	local dir  = LrPrefs.prefsForPlugin().lastOutDir
+	if not dir or not LrFileUtils.exists(dir) then
+		dir = LrPathUtils.getStandardFilePath('pictures')
+	end
 	return LrPathUtils.child(dir, stem .. "_ultrahdr.jpg")
 end
 
@@ -111,6 +115,7 @@ local function doMerge(context)
 		sgamut = ToolRunner.SGAMUT[opts.sdrColorSpace],
 		gainmapQuality = opts.gainmapQuality,
 		gainmapScale   = opts.gainmapScale,
+		logPath        = LrPathUtils.child(Exporter.scratchDir(), "uhdrtool.log"),
 	}, binErr)
 
 	-- 6: report + cleanup.
@@ -132,7 +137,7 @@ local function doMerge(context)
 	else
 		LrDialogs.message(
 			"uhdrtool failed (exit " .. tostring(result.status) .. ")",
-			"Command:\n" .. result.command,
+			result.message .. "\n\nCommand:\n" .. result.command,
 			"critical")
 	end
 end

@@ -1,0 +1,387 @@
+--[[----------------------------------------------------------------------------
+
+UltraHdrExportProvider.lua
+
+Adds "UltraHDR" to the Export dialog's "Export To" menu.
+
+You export the SDR photos. Lightroom renders each one to its final location with
+the normal Export settings (location, naming, JPEG quality, colour space, sizing,
+metadata, watermark), so all of it is remembered and can be saved in a preset.
+For each photo the plugin then finds its HDR sibling (a virtual copy, or the
+original, with HDR on), renders that as a matching 32-bit TIFF and replaces the
+JPEG with the merged gain-map JPEG. The SDR image data is not re-encoded.
+
+------------------------------------------------------------------------------]]
+
+local LrDialogs   = import 'LrDialogs'
+local LrFileUtils = import 'LrFileUtils'
+local LrPathUtils = import 'LrPathUtils'
+local LrTasks     = import 'LrTasks'
+local LrView      = import 'LrView'
+
+local RenditionClassifier = require 'RenditionClassifier'
+local Exporter            = require 'Exporter'
+local BinaryLocator       = require 'BinaryLocator'
+local ToolRunner          = require 'ToolRunner'
+
+local bind = LrView.bind
+local provider = {}
+
+provider.hideSections     = { 'video' }
+provider.allowFileFormats = { 'JPEG' }
+provider.canExportVideo   = false
+
+provider.exportPresetFields = {
+	{ key = 'uhdr_hdrColorSpace',  default = 'match' },
+	{ key = 'uhdr_gainmapQuality', default = 95 },
+	{ key = 'uhdr_gainmapScale',   default = 1 },
+	{ key = 'uhdr_plainIfNoHdr',   default = false },
+	{ key = 'uhdr_instagramCrop',  default = false },
+}
+
+-- "Match SDR": the HDR space with the same primaries as the SDR JPEG's.
+local MATCHING_HDR = {
+	sRGB      = 'sRGB_hdr',
+	DisplayP3 = 'p3_hdr',
+	Rec2020   = 'Rec2020_hdr',
+}
+
+-- The photo shapes (width / height) Instagram shows without cropping them itself.
+local INSTAGRAM_MIN_ASPECT = 3 / 4
+local INSTAGRAM_MAX_ASPECT = 1.91
+
+-- Instagram's limit is on width, so every photo is rendered 1080 px wide whatever
+-- its orientation, then cropped. The height is only there because Lightroom asks
+-- for one; it is tall enough never to be what limits the size.
+local INSTAGRAM_SIZE = {
+	LR_size_doConstrain        = true,
+	LR_size_userWantsConstrain = true,
+	LR_size_doNotEnlarge       = true,
+	LR_size_resizeType         = 'wh',
+	LR_size_units              = 'pixels',
+	LR_size_maxWidth           = 1080,
+	LR_size_maxHeight          = 8000,
+}
+
+local function applyInstagramSize(settings)
+	for key, value in pairs(INSTAGRAM_SIZE) do settings[key] = value end
+end
+
+local BAD_COLOR_SPACE = "UltraHDR needs sRGB, Display P3 or Rec. 2020. "
+	.. "Change Color Space under File Settings."
+
+-- Settings that change the pixel grid or draw on the image. Both renditions must
+-- get the same ones or the gain map won't line up.
+local CARRIED_KEYS = {
+	'LR_size_doConstrain', 'LR_size_userWantsConstrain', 'LR_size_doNotEnlarge',
+	'LR_size_resizeType', 'LR_size_maxWidth', 'LR_size_maxHeight',
+	'LR_size_megapixels', 'LR_size_percentage', 'LR_size_units',
+	'LR_size_resolution', 'LR_size_resolutionUnits',
+	'LR_outputSharpeningOn', 'LR_outputSharpeningMedia', 'LR_outputSharpeningLevel',
+	'LR_useWatermark', 'LR_watermarking_id',
+}
+
+--------------------------------------------------------------------------------
+-- Dialog
+
+local function checkColorSpace(props)
+	local cs = props.LR_export_colorSpace
+	if cs == nil or MATCHING_HDR[cs] then
+		props.LR_cantExportBecause = nil
+	else
+		props.LR_cantExportBecause = BAD_COLOR_SPACE
+	end
+end
+
+-- Show the Instagram size in Image Sizing, so it is also stored in saved presets.
+local function showInstagramSize(props)
+	if props.uhdr_instagramCrop then applyInstagramSize(props) end
+end
+
+function provider.startDialog(props)
+	props:addObserver('LR_export_colorSpace', checkColorSpace)
+	checkColorSpace(props)
+	props:addObserver('uhdr_instagramCrop', showInstagramSize)
+	showInstagramSize(props)
+end
+
+-- Lightroom renders the SDR half; make sure it really is a plain SDR JPEG even if
+-- HDR Output was left ticked by an earlier export.
+function provider.updateExportSettings(settings)
+	settings.LR_format               = 'JPEG'
+	settings.LR_enableHDRDisplay     = false
+	settings.LR_maximumCompatibility = false
+	if settings.uhdr_instagramCrop then applyInstagramSize(settings) end
+end
+
+function provider.sectionsForTopOfDialog(f, props)
+	local labelWidth = LrView.share 'uhdr_label'
+	local function label(title)
+		return f:static_text { title = title, alignment = 'right', width = labelWidth }
+	end
+	return {
+		{
+			title = "UltraHDR",
+			bind_to_object = props,
+			spacing = f:control_spacing(),
+
+			f:static_text {
+				title = "Select your SDR photos. Each one is merged with its HDR virtual copy, "
+					.. "which is found automatically. File Settings below apply to the SDR image.",
+				width_in_chars = 60,
+				height_in_lines = 2,
+				fill_horizontal = 1,
+			},
+			f:row {
+				label "HDR color space:",
+				f:popup_menu {
+					value = bind 'uhdr_hdrColorSpace',
+					items = {
+						{ title = "Match SDR (recommended)", value = 'match' },
+						{ title = "HDR sRGB (Rec. 709)",     value = 'sRGB_hdr' },
+						{ title = "HDR Display P3",          value = 'p3_hdr' },
+						{ title = "HDR Rec. 2020",           value = 'Rec2020_hdr' },
+					},
+				},
+			},
+			f:row {
+				label "Gain map quality:",
+				f:edit_field {
+					value = bind 'uhdr_gainmapQuality',
+					width_in_digits = 4, min = 1, max = 100, precision = 0,
+				},
+			},
+			f:row {
+				label "Gain map resolution:",
+				f:popup_menu {
+					value = bind 'uhdr_gainmapScale',
+					items = {
+						{ title = "Full",                   value = 1 },
+						{ title = "Half (smaller file)",    value = 2 },
+						{ title = "Quarter (smallest file)", value = 4 },
+					},
+				},
+			},
+			f:checkbox {
+				title = "Export photos without an HDR copy as normal JPEGs",
+				value = bind 'uhdr_plainIfNoHdr',
+			},
+			f:checkbox {
+				title = "Crop and resize for Instagram (1080 px wide; overrides Image Sizing)",
+				value = bind 'uhdr_instagramCrop',
+			},
+		},
+	}
+end
+
+--------------------------------------------------------------------------------
+-- Pairing
+
+-- The original plus all its virtual copies.
+local function family(photo)
+	local master = photo
+	if photo:getRawMetadata('isVirtualCopy') then
+		master = photo:getRawMetadata('masterPhoto') or photo
+	end
+	local members = { master }
+	for _, copy in ipairs(master:getRawMetadata('virtualCopies') or {}) do
+		members[#members + 1] = copy
+	end
+	return members
+end
+
+local function displayName(photo)
+	local name = photo:getFormattedMetadata('fileName') or "photo"
+	local copy = photo:getFormattedMetadata('copyName')
+	if copy and copy ~= "" then name = name .. " (" .. copy .. ")" end
+	return name
+end
+
+--[[
+Decide what happens to every selected photo. HDR photos, and SDR photos that
+can't be merged, are removed from the session so Lightroom never renders them.
+Returns jobs (SDR photo id -> HDR photo, or false for a plain JPEG) and a list of
+human-readable reasons for anything skipped.
+]]
+local function planExport(session, plainIfNoHdr)
+	local photos, selected, isHdr = {}, {}, {}
+	for photo in session:photosToExport() do
+		photos[#photos + 1] = photo
+		selected[photo.localIdentifier] = true
+	end
+	local function hdr(photo)
+		local id = photo.localIdentifier
+		if isHdr[id] == nil then isHdr[id] = RenditionClassifier.isHdr(photo) end
+		return isHdr[id]
+	end
+
+	local jobs, skipped = {}, {}
+	local function skip(photo, why)
+		skipped[#skipped + 1] = displayName(photo) .. ": " .. why
+	end
+
+	for _, photo in ipairs(photos) do
+		if hdr(photo) then
+			session:removePhoto(photo)
+			local sdrSelected = false
+			for _, member in ipairs(family(photo)) do
+				if selected[member.localIdentifier] and not hdr(member) then sdrSelected = true end
+			end
+			if not sdrSelected then
+				skip(photo, "this is an HDR version. Select its SDR version instead.")
+			end
+		else
+			local all, chosen = {}, {}
+			for _, member in ipairs(family(photo)) do
+				if hdr(member) then
+					all[#all + 1] = member
+					if selected[member.localIdentifier] then chosen[#chosen + 1] = member end
+				end
+			end
+			local match = (#chosen == 1 and chosen[1]) or (#all == 1 and all[1]) or nil
+			if match then
+				jobs[photo.localIdentifier] = match
+			elseif #all == 0 and plainIfNoHdr then
+				jobs[photo.localIdentifier] = false
+			else
+				session:removePhoto(photo)
+				skip(photo, #all == 0 and "no HDR virtual copy found."
+					or "it has several HDR copies. Select the one to use as well.")
+			end
+		end
+	end
+	return jobs, skipped
+end
+
+--------------------------------------------------------------------------------
+-- Export
+
+local function deleteIfPresent(path)
+	if path and LrFileUtils.exists(path) then LrFileUtils.delete(path) end
+end
+
+-- Run uhdrtool with `spec` and replace `sdrPath` with its output. The tool writes
+-- next to the destination first, so a failure can't leave a half-written file
+-- under the final name. Returns ok, err.
+local function replaceWithOutput(sdrPath, spec, props, scratch)
+	spec.sdr     = sdrPath
+	spec.out     = LrPathUtils.removeExtension(sdrPath) .. "_merging.jpg"
+	spec.logPath = LrPathUtils.child(scratch, "uhdrtool.log")
+	if props.uhdr_instagramCrop then
+		spec.minAspect, spec.maxAspect = INSTAGRAM_MIN_ASPECT, INSTAGRAM_MAX_ASPECT
+	end
+
+	local result = ToolRunner.run(spec)
+	deleteIfPresent(spec.hdr)   -- often several hundred MB; don't hold it for the batch
+	if not (result.ok and LrFileUtils.exists(spec.out)) then
+		deleteIfPresent(spec.out)
+		return false, result.message or "uhdrtool failed."
+	end
+
+	deleteIfPresent(sdrPath)
+	local moved, moveErr = LrFileUtils.move(spec.out, sdrPath)
+	if not moved then
+		return false, "The finished file is at " .. spec.out .. " but couldn't be renamed. "
+			.. tostring(moveErr or "")
+	end
+	return true
+end
+
+-- Finish one photo in place: merge it with `hdrPhoto`, or just crop it if that is
+-- false. Returns ok, err.
+local function finishPhoto(sdrPath, hdrPhoto, props, binary, scratch)
+	if not hdrPhoto then
+		if not props.uhdr_instagramCrop then return true end
+		return replaceWithOutput(sdrPath, { binary = binary }, props, scratch)
+	end
+
+	local sdrSpace = props.LR_export_colorSpace
+	local hdrSpace = props.uhdr_hdrColorSpace
+	if not Exporter.HDR_COLORSPACE[hdrSpace] then hdrSpace = MATCHING_HDR[sdrSpace] end
+
+	local carried = {}
+	for _, key in ipairs(CARRIED_KEYS) do carried[key] = props[key] end
+	if props.uhdr_instagramCrop then applyInstagramSize(carried) end
+
+	local tiff, exportErr = Exporter.exportHdrTiff(hdrPhoto, "hdr", hdrSpace, nil,
+		{ dir = scratch, settings = carried })
+	if not tiff then
+		return false, "Lightroom couldn't render the HDR copy. " .. tostring(exportErr or "")
+	end
+
+	return replaceWithOutput(sdrPath, {
+		binary = binary,
+		hdr    = tiff,
+		cgamut = ToolRunner.CGAMUT[hdrSpace],
+		sgamut = ToolRunner.SGAMUT[sdrSpace],
+		gainmapQuality = math.floor(tonumber(props.uhdr_gainmapQuality) or 95),
+		gainmapScale   = props.uhdr_gainmapScale or 1,
+	}, props, scratch)
+end
+
+-- Keep the SDR render after a failure, but under a name that says what it is.
+local function setAsideSdr(path)
+	if not LrFileUtils.exists(path) then return "" end
+	local aside = LrFileUtils.chooseUniqueFileName(
+		LrPathUtils.removeExtension(path) .. "_SDR-only.jpg")
+	if LrFileUtils.move(path, aside) then
+		return "\nThe SDR JPEG was kept as " .. LrPathUtils.leafName(aside) .. "."
+	end
+	return ""
+end
+
+function provider.processRenderedPhotos(functionContext, exportContext)
+	local props   = exportContext.propertyTable
+	local session = exportContext.exportSession
+
+	if not MATCHING_HDR[props.LR_export_colorSpace] then
+		LrDialogs.message("Cannot export UltraHDR", BAD_COLOR_SPACE, "warning")
+		for photo in session:photosToExport() do session:removePhoto(photo) end
+		return
+	end
+	local binary, binErr = BinaryLocator.resolve()
+	if binErr then
+		LrDialogs.message("Cannot export UltraHDR", binErr, "critical")
+		for photo in session:photosToExport() do session:removePhoto(photo) end
+		return
+	end
+
+	local jobs, skipped = planExport(session, props.uhdr_plainIfNoHdr)
+	local total = session:countRenditions()
+
+	if total > 0 then
+		exportContext:configureProgress {
+			title = total == 1 and "Exporting 1 UltraHDR photo"
+				or ("Exporting " .. total .. " UltraHDR photos"),
+		}
+		-- One folder per export, so two exports running at once can't collide.
+		local scratch = Exporter.newScratchDir()
+		functionContext:addCleanupHandler(function()
+			deleteIfPresent(LrPathUtils.child(scratch, "hdr.tif"))
+			deleteIfPresent(LrPathUtils.child(scratch, "uhdrtool.log"))
+			deleteIfPresent(scratch)
+		end)
+
+		for _, rendition in exportContext:renditions { stopIfCanceled = true } do
+			local rendered, pathOrErr = rendition:waitForRender()
+			local hdrPhoto = jobs[rendition.photo.localIdentifier]
+			-- A failed SDR render is already reported by Lightroom.
+			if rendered then
+				local ran, ok, err = LrTasks.pcall(finishPhoto, pathOrErr, hdrPhoto, props,
+					binary, scratch)
+				if not ran then ok, err = false, tostring(ok) end
+				if not ok then
+					rendition:uploadFailed(err .. setAsideSdr(pathOrErr))
+				end
+			end
+		end
+	end
+
+	if #skipped > 0 then
+		LrDialogs.message(
+			#skipped == 1 and "1 photo was skipped" or (#skipped .. " photos were skipped"),
+			table.concat(skipped, "\n"), "warning")
+	end
+end
+
+return provider

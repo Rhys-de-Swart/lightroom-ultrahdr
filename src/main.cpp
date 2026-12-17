@@ -12,10 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "ultrahdr_api.h"
 #include "tiff_reader.h"
 #include "encoder.h"
+#include "jpeg_crop.h"
 
 namespace {
 
@@ -42,6 +44,10 @@ void printUsage(const char* argv0) {
         "  --gainmap-scale <1-128>\n"
         "                   store the gain map downscaled by this factor per dimension\n"
         "                   (default 1 = full res, 2 = half, 4 = quarter); gain map only\n"
+        "  --min-aspect <r>, --max-aspect <r>\n"
+        "                   center-crop both images so width/height is within these\n"
+        "                   limits (e.g. 0.75 and 1.91); the SDR JPEG is cropped\n"
+        "                   losslessly. Without --hdr, only the JPEG is cropped\n"
         "  --version        print version (incl. linked libultrahdr) and exit\n"
         "  --help           print this help and exit\n",
         kToolVersion, argv0);
@@ -51,6 +57,26 @@ void printVersion() {
     // UHDR_LIB_VERSION_STR comes from the linked libultrahdr header; printing it
     // confirms we are compiled against the vendored copy.
     std::printf("uhdrtool %s (libultrahdr %s)\n", kToolVersion, UHDR_LIB_VERSION_STR);
+}
+
+bool readFile(const std::string& path, std::vector<uint8_t>& bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t chunk[65536];
+    size_t got;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        bytes.insert(bytes.end(), chunk, chunk + got);
+    }
+    const bool ok = !std::ferror(f) && !bytes.empty();
+    std::fclose(f);
+    return ok;
+}
+
+bool writeFile(const std::string& path, const std::vector<uint8_t>& bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const size_t wrote = std::fwrite(bytes.data(), 1, bytes.size(), f);
+    return std::fclose(f) == 0 && wrote == bytes.size();
 }
 
 }  // namespace
@@ -68,6 +94,8 @@ int main(int argc, char** argv) {
     int sgamut = 0;  // sRGB
     int gainmapQuality = 95;  // libultrahdr's own gain-map default
     int gainmapScale = 1;     // full resolution, libultrahdr's default
+    double minAspect = 0.0;   // 0 = no limit
+    double maxAspect = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -115,6 +143,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             gainmapScale = static_cast<int>(s);
+        } else if (std::strcmp(a, "--min-aspect") == 0 || std::strcmp(a, "--max-aspect") == 0) {
+            const char* v = needValue(a); if (!v) return 2;
+            char* end = nullptr;
+            double r = std::strtod(v, &end);
+            if (end == v || *end != '\0' || !(r >= 0.05 && r <= 20.0)) {
+                std::fprintf(stderr, "error: %s must be a ratio from 0.05 to 20 (got '%s')\n", a, v);
+                return 2;
+            }
+            (std::strcmp(a, "--min-aspect") == 0 ? minAspect : maxAspect) = r;
         } else if (std::strcmp(a, "--dump-raw") == 0) {
             const char* v = needValue("--dump-raw"); if (!v) return 2; dumpRawPath = v;
         } else if (std::strcmp(a, "--print-clamps") == 0) {
@@ -124,6 +161,37 @@ int main(int argc, char** argv) {
             printUsage(argv[0]);
             return 2;
         }
+    }
+
+    const bool cropping = minAspect > 0.0 || maxAspect > 0.0;
+    if (minAspect <= 0.0) minAspect = 0.05;
+    if (maxAspect <= 0.0) maxAspect = 20.0;
+    if (minAspect > maxAspect) {
+        std::fprintf(stderr, "error: --min-aspect is larger than --max-aspect\n");
+        return 2;
+    }
+
+    if (hdrPath.empty() && cropping && !sdrPath.empty() && !outPath.empty()) {
+        std::vector<uint8_t> jpeg;
+        uhdrtool::CropRect rect;
+        int w = 0, h = 0;
+        std::string err;
+        if (!readFile(sdrPath, jpeg)) {
+            std::fprintf(stderr, "error: cannot read '%s'\n", sdrPath.c_str());
+            return 1;
+        }
+        if (!uhdrtool::planAspectCrop(jpeg, minAspect, maxAspect, rect, w, h, err) ||
+            ((rect.width != w || rect.height != h) &&
+             !uhdrtool::cropJpegLossless(jpeg, rect, err))) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        if (!writeFile(outPath, jpeg)) {
+            std::fprintf(stderr, "error: cannot write '%s'\n", outPath.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "wrote %s (%dx%d)\n", outPath.c_str(), rect.width, rect.height);
+        return 0;
     }
 
     if (hdrPath.empty()) {
@@ -160,6 +228,30 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    std::vector<uint8_t> sdrJpeg;
+    if (!printClamps && !readFile(sdrPath, sdrJpeg)) {
+        std::fprintf(stderr, "error: cannot read SDR JPEG '%s'\n", sdrPath.c_str());
+        return 1;
+    }
+    if (cropping && !sdrJpeg.empty()) {
+        uhdrtool::CropRect rect;
+        int w = 0, h = 0;
+        if (!uhdrtool::planAspectCrop(sdrJpeg, minAspect, maxAspect, rect, w, h, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        // Mismatched inputs are left alone; the encoder reports them clearly.
+        if (w == hdr.width && h == hdr.height && (rect.width != w || rect.height != h)) {
+            if (!uhdrtool::cropJpegLossless(sdrJpeg, rect, err)) {
+                std::fprintf(stderr, "error: %s\n", err.c_str());
+                return 1;
+            }
+            uhdrtool::cropHdr(hdr, rect);
+            std::fprintf(stderr, "cropped to %dx%d at %d,%d\n", rect.width, rect.height,
+                         rect.x, rect.y);
+        }
+    }
+
     // --- compute the per-image gain-map clamps (-K / -L) ---------------------
     uhdrtool::Clamps clamps = uhdrtool::computeClamps(hdr);
     std::fprintf(stderr, "clamps: peak=%.3f (%.2f stops)  K=%.3f  L=%d\n",
@@ -174,7 +266,7 @@ int main(int argc, char** argv) {
     }
 
     // --- encode (scenario 3): fuse HDR buffer + SDR JPEG -> gain-map JPEG -----
-    if (!uhdrtool::encodeUltraHdr(hdr, clamps, sdrPath, cgamut, sgamut, gainmapQuality,
+    if (!uhdrtool::encodeUltraHdr(hdr, clamps, sdrJpeg, cgamut, sgamut, gainmapQuality,
                                   gainmapScale, outPath, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;

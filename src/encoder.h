@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "tiff_reader.h"
 
@@ -28,12 +29,12 @@ struct Clamps {
 Clamps computeClamps(const HdrImage& img, double percentile = 99.9, double margin = 1.05);
 
 // Encode scenario 3. `hdrCgamut`/`sdrCgamut` are the libultrahdr color-gamut
-// enum values (0/1/2 and 0/1). Reads `sdrJpegPath` bytes, registers both
+// enum values (0/1/2 and 0/1). `sdrJpeg` is passed through untouched. Registers both
 // intents, sets K/L, the gain-map JPEG quality (1-100) and the gain-map downscale
 // factor (1-128), encodes, and writes the gain-map JPEG to `outPath`.
 // Returns true on success; on failure fills `error`.
 bool encodeUltraHdr(const HdrImage& hdr, const Clamps& clamps,
-                    const std::string& sdrJpegPath, int hdrCgamut, int sdrCgamut,
+                    const std::vector<uint8_t>& sdrJpeg, int hdrCgamut, int sdrCgamut,
                     int gainmapQuality, int gainmapScale,
                     const std::string& outPath, std::string& error);
 

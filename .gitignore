@@ -24,3 +24,8 @@
 openspec/
 dev/
 /test pics/
+
+# Copied in by the build
+/lua/lightroom-hdr.lrplugin/bin/
+
+__pycache__/

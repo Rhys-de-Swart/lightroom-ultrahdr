@@ -17,11 +17,16 @@ of executing, so the Lua flow is fully testable before uhdrtool exists.
 
 ------------------------------------------------------------------------------]]
 
-local LrTasks = import 'LrTasks'
+local LrTasks     = import 'LrTasks'
+local LrFileUtils = import 'LrFileUtils'
 
 local ToolRunner = {}
 
 local function quote(s)
+	if not WIN_ENV then
+		-- Single quotes: the shell leaves $, ` and \ in file names alone.
+		return "'" .. s:gsub("'", "'\\''") .. "'"
+	end
 	return '"' .. s .. '"'
 end
 
@@ -32,15 +37,17 @@ ToolRunner.SGAMUT = { ["sRGB"] = 0, ["DisplayP3"] = 1, ["Rec2020"] = 2 }
 --[[
 Build the command string.
   spec = { binary=, hdr=, sdr=, out=, cgamut=<int?>, sgamut=<int?>, gainmapQuality=<int?>,
-           gainmapScale=<int?> }
+           gainmapScale=<int?>, minAspect=<number?>, maxAspect=<number?>,
+           logPath=<file for the tool's output?> }
+  Leave out `hdr` to only crop the SDR JPEG.
 ]]
 function ToolRunner.buildCommand(spec)
 	local parts = {
 		quote(spec.binary),
-		"--hdr", quote(spec.hdr),
 		"--sdr", quote(spec.sdr),
 		"--out", quote(spec.out),
 	}
+	if spec.hdr then parts[#parts + 1] = "--hdr"; parts[#parts + 1] = quote(spec.hdr) end
 	if spec.cgamut then parts[#parts + 1] = "--cgamut"; parts[#parts + 1] = tostring(spec.cgamut) end
 	if spec.sgamut then parts[#parts + 1] = "--sgamut"; parts[#parts + 1] = tostring(spec.sgamut) end
 	if spec.gainmapQuality then
@@ -48,6 +55,17 @@ function ToolRunner.buildCommand(spec)
 	end
 	if spec.gainmapScale then
 		parts[#parts + 1] = "--gainmap-scale"; parts[#parts + 1] = tostring(spec.gainmapScale)
+	end
+
+	if spec.minAspect then
+		parts[#parts + 1] = "--min-aspect"; parts[#parts + 1] = string.format("%.4f", spec.minAspect)
+	end
+	if spec.maxAspect then
+		parts[#parts + 1] = "--max-aspect"; parts[#parts + 1] = string.format("%.4f", spec.maxAspect)
+	end
+	if spec.logPath then
+		parts[#parts + 1] = ">"; parts[#parts + 1] = quote(spec.logPath)
+		parts[#parts + 1] = "2>&1"
 	end
 
 	local cmd = table.concat(parts, " ")
@@ -62,7 +80,8 @@ Run uhdrtool.
 Returns a result table:
   { dryRun = true,  command = <string> }                         -- binary missing
   { ok = true,      command = <string> }                         -- exit 0
-  { ok = false,     command = <string>, status = <int> }         -- non-zero exit
+  { ok = false,     command = <string>, status = <int>,          -- non-zero exit
+                    message = <string> }                         -- tool's own error
 
 `binErr` is the BinaryLocator error (non-nil when the binary is absent).
 ]]
@@ -77,7 +96,14 @@ function ToolRunner.run(spec, binErr)
 	if status == 0 then
 		return { ok = true, command = command }
 	end
-	return { ok = false, command = command, status = status }
+	-- macOS returns the raw wait status: exit code 1 arrives as 256.
+	if not WIN_ENV and status >= 256 then status = math.floor(status / 256) end
+
+	local output = spec.logPath and LrFileUtils.exists(spec.logPath)
+		and LrFileUtils.readFile(spec.logPath) or ""
+	local message = output:match("error: (.-)%s*$") or output:match("^%s*(.-)%s*$")
+	if message == "" then message = "uhdrtool failed (exit " .. tostring(status) .. ")." end
+	return { ok = false, command = command, status = status, message = message }
 end
 
 return ToolRunner

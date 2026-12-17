@@ -29,5 +29,11 @@ return {
 		},
 	},
 
+	-- Adds "UltraHDR" to the Export dialog's "Export To" menu.
+	LrExportServiceProvider = {
+		title = LOC "$$$/LightroomHdr/ExportTitle=UltraHDR",
+		file  = "UltraHdrExportProvider.lua",
+	},
+
 	VERSION = { major = 1, minor = 0, revision = 0, build = 0 },
 }
