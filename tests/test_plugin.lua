@@ -168,12 +168,89 @@ test('Instagram option sizes both renders', function()
 	assert(f[aFile] == 'merged' and f['Lone.jpg'] == 'plain')
 	assert(hdrExports[1].LR_size_maxWidth == 1080 and hdrExports[1].LR_size_resizeType == 'wh')
 end)
-test('dialog warns and fills in the size', function()
-	local observers = {}
-	local p = { LR_export_colorSpace = 'AdobeRGB', addObserver = function(_, k, f) observers[k] = f end }
+-- A property table that calls observers when a value changes, like Lightroom's.
+local function dialogProps(values)
+	local store, observers = {}, {}
+	for k, v in pairs(values) do store[k] = v end
+	local p = setmetatable({}, {
+		__index = function(_, k)
+			if k == 'addObserver' then
+				return function(_, key, f)
+					observers[key] = observers[key] or {}
+					table.insert(observers[key], f)
+				end
+			end
+			return store[k]
+		end,
+		__newindex = function(t, k, v)
+			if store[k] == v then return end
+			store[k] = v
+			for _, f in ipairs(observers[k] or {}) do f(t, k, v) end
+		end,
+	})
 	provider.startDialog(p)
+	return p
+end
+
+local MY_SIZE = { LR_size_doConstrain = true, LR_size_resizeType = 'longEdge',
+	LR_size_maxWidth = 2048, LR_size_maxHeight = 2048, LR_size_units = 'pixels',
+	LR_size_doNotEnlarge = false }
+
+test('dialog refuses an unsupported colour space', function()
+	local p = dialogProps { LR_export_colorSpace = 'AdobeRGB' }
 	assert(p.LR_cantExportBecause and not p.LR_size_maxWidth)
-	p.uhdr_instagramCrop = true; observers.uhdr_instagramCrop(p)
-	assert(p.LR_size_maxWidth == 1080)
+	p.LR_export_colorSpace = 'DisplayP3'
+	assert(p.LR_cantExportBecause == nil)
+end)
+test('dialog keeps HDR Output off', function()
+	local p = dialogProps { LR_enableHDRDisplay = true }
+	assert(p.LR_enableHDRDisplay == false)
+	p.LR_enableHDRDisplay = true
+	assert(p.LR_enableHDRDisplay == false)
+end)
+test('unticking Instagram puts the earlier size back', function()
+	local p = dialogProps(MY_SIZE)
+	p.uhdr_instagramCrop = true
+	assert(p.LR_size_maxWidth == 1080 and p.LR_size_resizeType == 'wh' and p.LR_size_doNotEnlarge)
+	p.uhdr_instagramCrop = false
+	for k, v in pairs(MY_SIZE) do assert(p[k] == v, k) end
+	assert(p.uhdr_savedSize == '')
+end)
+test('the earlier size survives reopening the dialog', function()
+	local p = dialogProps(MY_SIZE)
+	p.uhdr_instagramCrop = true
+	local reopened = { uhdr_instagramCrop = true, uhdr_savedSize = p.uhdr_savedSize }
+	for _, k in ipairs { 'LR_size_doConstrain', 'LR_size_resizeType', 'LR_size_units',
+		'LR_size_maxWidth', 'LR_size_maxHeight', 'LR_size_doNotEnlarge' } do reopened[k] = p[k] end
+	local q2 = dialogProps(reopened)
+	q2.uhdr_instagramCrop = false
+	for k, v in pairs(MY_SIZE) do assert(q2[k] == v, k) end
+end)
+test('unticking Instagram with no earlier size turns resizing off', function()
+	local p = dialogProps { LR_size_doConstrain = false }
+	p.uhdr_instagramCrop = true
+	assert(p.LR_size_doConstrain == true)
+	p.uhdr_instagramCrop = false
+	assert(p.LR_size_doConstrain == false)
+end)
+test('changing Image Sizing by hand unticks Instagram', function()
+	local p = dialogProps(MY_SIZE)
+	p.uhdr_instagramCrop = true
+	p.LR_size_doConstrain = false
+	assert(p.uhdr_instagramCrop == false and p.LR_size_doConstrain == false)
+	p.uhdr_instagramCrop = true
+	p.LR_size_maxWidth = 1500
+	assert(p.uhdr_instagramCrop == false and p.LR_size_maxWidth == 1500 and p.LR_size_doConstrain)
+end)
+test('opening the dialog clears a leftover Instagram size', function()
+	local leftover = {}
+	for k, v in pairs { LR_size_doConstrain = true, LR_size_resizeType = 'wh', LR_size_units = 'pixels',
+		LR_size_maxWidth = 1080, LR_size_maxHeight = 8000 } do leftover[k] = v end
+	local p = dialogProps(leftover)
+	assert(p.LR_size_doConstrain == false)
+end)
+test('a preset with Instagram ticked shows its size', function()
+	local p = dialogProps { uhdr_instagramCrop = true }
+	assert(p.LR_size_maxWidth == 1080 and p.uhdr_instagramCrop)
 end)
 print('all passed')

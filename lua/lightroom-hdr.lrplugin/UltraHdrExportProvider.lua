@@ -37,6 +37,9 @@ provider.exportPresetFields = {
 	{ key = 'uhdr_gainmapScale',   default = 1 },
 	{ key = 'uhdr_plainIfNoHdr',   default = false },
 	{ key = 'uhdr_instagramCrop',  default = false },
+	-- The Image Sizing settings from before the Instagram option was ticked, so
+	-- unticking it can put them back. Empty when there is nothing to restore.
+	{ key = 'uhdr_savedSize',      default = '' },
 }
 
 -- "Match SDR": the HDR space with the same primaries as the SDR JPEG's.
@@ -63,8 +66,49 @@ local INSTAGRAM_SIZE = {
 	LR_size_maxHeight          = 8000,
 }
 
+local SIZE_KEYS = {}
+for key in pairs(INSTAGRAM_SIZE) do SIZE_KEYS[#SIZE_KEYS + 1] = key end
+table.sort(SIZE_KEYS)
+
+-- The Image Sizing controls a person can see. If any of them no longer shows the
+-- Instagram size, they have chosen their own.
+local VISIBLE_SIZE_KEYS = {
+	'LR_size_doConstrain', 'LR_size_resizeType', 'LR_size_units',
+	'LR_size_maxWidth', 'LR_size_maxHeight',
+}
+
 local function applyInstagramSize(settings)
 	for key, value in pairs(INSTAGRAM_SIZE) do settings[key] = value end
+end
+
+local function showsInstagramSize(props)
+	for _, key in ipairs(VISIBLE_SIZE_KEYS) do
+		if props[key] ~= INSTAGRAM_SIZE[key] then return false end
+	end
+	return true
+end
+
+-- Preset fields hold only simple values, so the sizing is kept as a string such as
+-- "LR_size_doConstrain=btrue;LR_size_maxWidth=n2048;LR_size_units=spixels".
+local function serializeSize(props)
+	local parts = {}
+	for _, key in ipairs(SIZE_KEYS) do
+		local value = props[key]
+		local kind = type(value)
+		if kind == 'boolean' or kind == 'number' or kind == 'string' then
+			parts[#parts + 1] = key .. '=' .. kind:sub(1, 1) .. tostring(value)
+		end
+	end
+	return table.concat(parts, ';')
+end
+
+local function restoreSize(props, saved)
+	for key, kind, text in saved:gmatch('([%w_]+)=(%a)([^;]*)') do
+		local value = text
+		if kind == 'b' then value = (text == 'true')
+		elseif kind == 'n' then value = tonumber(text) end
+		props[key] = value
+	end
 end
 
 local BAD_COLOR_SPACE = "UltraHDR needs sRGB, Display P3 or Rec. 2020. "
@@ -93,16 +137,62 @@ local function checkColorSpace(props)
 	end
 end
 
--- Show the Instagram size in Image Sizing, so it is also stored in saved presets.
-local function showInstagramSize(props)
-	if props.uhdr_instagramCrop then applyInstagramSize(props) end
+-- Set while the plugin itself changes Image Sizing, so the size observer doesn't
+-- take a half-applied size for a change the person made.
+local changingSize = false
+
+local function setSize(props, fn)
+	changingSize = true
+	local ok, err = pcall(fn)
+	changingSize = false
+	if not ok then error(err, 0) end
+end
+
+--[[
+The Instagram checkbox and Image Sizing stay in step, so either one turns the
+option off:
+  * Ticking it shows the Instagram size in Image Sizing and remembers the size
+    that was there.
+  * Unticking it puts that size back, or turns Resize to Fit off if there is none.
+  * Changing Image Sizing by hand unticks it and keeps the new size.
+]]
+local function instagramToggled(props)
+	if props.uhdr_instagramCrop then
+		if not showsInstagramSize(props) then props.uhdr_savedSize = serializeSize(props) end
+		setSize(props, function() applyInstagramSize(props) end)
+	elseif showsInstagramSize(props) then
+		local saved = props.uhdr_savedSize
+		setSize(props, function()
+			if type(saved) == 'string' and saved ~= '' then restoreSize(props, saved) end
+			if showsInstagramSize(props) then props.LR_size_doConstrain = false end
+		end)
+		props.uhdr_savedSize = ''
+	end
+end
+
+local function sizeChanged(props)
+	if changingSize or not props.uhdr_instagramCrop then return end
+	if not showsInstagramSize(props) then
+		props.uhdr_savedSize = ''
+		props.uhdr_instagramCrop = false
+	end
+end
+
+-- Lightroom renders the SDR half, so HDR Output must stay off. Untick it right
+-- away instead of ignoring it silently at export time.
+local function keepHdrOutputOff(props)
+	if props.LR_enableHDRDisplay then props.LR_enableHDRDisplay = false end
 end
 
 function provider.startDialog(props)
 	props:addObserver('LR_export_colorSpace', checkColorSpace)
 	checkColorSpace(props)
-	props:addObserver('uhdr_instagramCrop', showInstagramSize)
-	showInstagramSize(props)
+	props:addObserver('LR_enableHDRDisplay', keepHdrOutputOff)
+	keepHdrOutputOff(props)
+	props:addObserver('uhdr_instagramCrop', instagramToggled)
+	for _, key in ipairs(VISIBLE_SIZE_KEYS) do props:addObserver(key, sizeChanged) end
+	-- Also clears an Instagram size left behind by earlier versions of the plugin.
+	instagramToggled(props)
 end
 
 -- Lightroom renders the SDR half; make sure it really is a plain SDR JPEG even if
@@ -127,15 +217,18 @@ function provider.sectionsForTopOfDialog(f, props)
 
 			f:static_text {
 				title = "Select your SDR photos. Each one is merged with its HDR virtual copy, "
-					.. "which is found automatically. File Settings below apply to the SDR image.",
+					.. "which is found automatically.\nThe settings below apply to the final file. "
+					.. "The HDR copy is rendered to match: same size, sharpening and watermark.",
 				width_in_chars = 60,
-				height_in_lines = 2,
+				height_in_lines = 3,
 				fill_horizontal = 1,
 			},
 			f:row {
 				label "HDR color space:",
 				f:popup_menu {
 					value = bind 'uhdr_hdrColorSpace',
+					tooltip = "Colour space of the HDR version. Match SDR uses the "
+						.. "Color Space set under File Settings.",
 					items = {
 						{ title = "Match SDR (recommended)", value = 'match' },
 						{ title = "HDR sRGB (Rec. 709)",     value = 'sRGB_hdr' },
@@ -149,15 +242,20 @@ function provider.sectionsForTopOfDialog(f, props)
 				f:edit_field {
 					value = bind 'uhdr_gainmapQuality',
 					width_in_digits = 4, min = 1, max = 100, precision = 0,
+					tooltip = "JPEG quality of the gain map only. The SDR image keeps "
+						.. "the Quality set under File Settings.",
 				},
+				f:static_text { title = "(1–100)" },
 			},
 			f:row {
 				label "Gain map resolution:",
 				f:popup_menu {
 					value = bind 'uhdr_gainmapScale',
+					tooltip = "A smaller gain map makes a smaller file. The SDR image "
+						.. "is always full size.",
 					items = {
-						{ title = "Full",                   value = 1 },
-						{ title = "Half (smaller file)",    value = 2 },
+						{ title = "Full",                    value = 1 },
+						{ title = "Half (smaller file)",     value = 2 },
 						{ title = "Quarter (smallest file)", value = 4 },
 					},
 				},
@@ -167,8 +265,22 @@ function provider.sectionsForTopOfDialog(f, props)
 				value = bind 'uhdr_plainIfNoHdr',
 			},
 			f:checkbox {
-				title = "Crop and resize for Instagram (1080 px wide; overrides Image Sizing)",
+				title = "Crop and resize for Instagram (1080 px wide, 3:4 to 1.91:1)",
 				value = bind 'uhdr_instagramCrop',
+			},
+			f:static_text {
+				title = "Image Sizing is set for Instagram. Untick this to get your own "
+					.. "sizing back, or change Image Sizing to use it instead.",
+				visible = bind 'uhdr_instagramCrop',
+				width_in_chars = 60,
+				fill_horizontal = 1,
+			},
+			f:static_text {
+				title = "Limit File Size only applies to the SDR image. The gain map is "
+					.. "added afterwards, so the final file will be larger.",
+				visible = bind 'LR_jpeg_useLimitSize',
+				width_in_chars = 60,
+				fill_horizontal = 1,
 			},
 		},
 	}
